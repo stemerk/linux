@@ -2484,9 +2484,15 @@ static int ice_vc_get_phc_time(struct ice_vf *vf)
 		goto err;
 	}
 
-	len = sizeof(*phc_time);
+	/* iavf only logs an error status and would still take the time of a
+	 * full-size reply, so reply without one and let its read time out.
+	 */
+	if (ice_ptp_read_src_clk_reg(pf, NULL, &phc_time->time)) {
+		v_ret = VIRTCHNL_STATUS_ERR_NOT_SUPPORTED;
+		goto err;
+	}
 
-	phc_time->time = ice_ptp_read_src_clk_reg(pf, NULL);
+	len = sizeof(*phc_time);
 
 err:
 	/* send the response back to the VF */

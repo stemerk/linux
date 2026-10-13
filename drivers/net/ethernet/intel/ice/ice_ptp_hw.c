@@ -329,16 +329,26 @@ static u32 ice_ptp_tmr_cmd_to_port_reg(struct ice_hw *hw,
  * @cmd: Timer command
  *
  * Prepare the source timer for an upcoming timer sync command.
+ *
+ * Return: 0 on success, -ENODEV if there is no control PF to reach the source
+ * timer through.
  */
-void ice_ptp_src_cmd(struct ice_hw *hw, enum ice_ptp_tmr_cmd cmd)
+int ice_ptp_src_cmd(struct ice_hw *hw, enum ice_ptp_tmr_cmd cmd)
 {
 	struct ice_pf *pf = container_of(hw, struct ice_pf, hw);
 	u32 cmd_val = ice_ptp_tmr_cmd_to_src_reg(hw, cmd);
 
-	if (!ice_is_primary(hw))
+	guard(rcu)();
+
+	if (!ice_is_primary(hw)) {
 		hw = ice_get_primary_hw(pf);
+		if (!hw)
+			return -ENODEV;
+	}
 
 	wr32(hw, GLTSYN_CMD, cmd_val);
+
+	return 0;
 }
 
 /**
@@ -348,17 +358,27 @@ void ice_ptp_src_cmd(struct ice_hw *hw, enum ice_ptp_tmr_cmd cmd)
  * Write the SYNC_EXEC_CMD bit to the GLTSYN_CMD_SYNC register, and flush the
  * write immediately. This triggers the hardware to begin executing all of the
  * source and PHY timer commands synchronously.
+ *
+ * Return: 0 on success, -ENODEV if there is no control PF to reach the source
+ * timer through.
  */
-static void ice_ptp_exec_tmr_cmd(struct ice_hw *hw)
+static int ice_ptp_exec_tmr_cmd(struct ice_hw *hw)
 {
 	struct ice_pf *pf = container_of(hw, struct ice_pf, hw);
 
-	if (!ice_is_primary(hw))
+	guard(rcu)();
+
+	if (!ice_is_primary(hw)) {
 		hw = ice_get_primary_hw(pf);
+		if (!hw)
+			return -ENODEV;
+	}
 
 	guard(spinlock)(&pf->adapter->ptp_gltsyn_time_lock);
 	wr32(hw, GLTSYN_CMD_SYNC, SYNC_EXEC_CMD);
 	ice_flush(hw);
+
+	return 0;
 }
 
 /**
@@ -1983,7 +2003,9 @@ static int ice_read_phy_and_phc_time_eth56g(struct ice_hw *hw, u8 port,
 	tmr_idx = ice_get_ptp_src_clock_index(hw);
 
 	/* Prepare the PHC timer for a ICE_PTP_READ_TIME capture command */
-	ice_ptp_src_cmd(hw, ICE_PTP_READ_TIME);
+	err = ice_ptp_src_cmd(hw, ICE_PTP_READ_TIME);
+	if (err)
+		return err;
 
 	/* Prepare the PHY timer for a ICE_PTP_READ_TIME capture command */
 	err = ice_ptp_one_port_cmd(hw, port, ICE_PTP_READ_TIME);
@@ -1991,15 +2013,25 @@ static int ice_read_phy_and_phc_time_eth56g(struct ice_hw *hw, u8 port,
 		return err;
 
 	/* Issue the sync to start the ICE_PTP_READ_TIME capture */
-	ice_ptp_exec_tmr_cmd(hw);
+	err = ice_ptp_exec_tmr_cmd(hw);
+	if (err)
+		return err;
 
 	/* Read the captured PHC time from the shadow time registers */
 	if (ice_is_primary(hw)) {
 		zo = rd32(hw, GLTSYN_SHTIME_0(tmr_idx));
 		lo = rd32(hw, GLTSYN_SHTIME_L(tmr_idx));
 	} else {
-		zo = rd32(ice_get_primary_hw(pf), GLTSYN_SHTIME_0(tmr_idx));
-		lo = rd32(ice_get_primary_hw(pf), GLTSYN_SHTIME_L(tmr_idx));
+		struct ice_hw *pri_hw;
+
+		guard(rcu)();
+
+		pri_hw = ice_get_primary_hw(pf);
+		if (!pri_hw)
+			return -ENODEV;
+
+		zo = rd32(pri_hw, GLTSYN_SHTIME_0(tmr_idx));
+		lo = rd32(pri_hw, GLTSYN_SHTIME_L(tmr_idx));
 	}
 	*phc_time = (u64)lo << 32 | zo;
 
@@ -2057,7 +2089,10 @@ static int ice_sync_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 	 * and it will be interpreted correctly.
 	 */
 
-	ice_ptp_src_cmd(hw, ICE_PTP_NOP);
+	err = ice_ptp_src_cmd(hw, ICE_PTP_NOP);
+	if (err)
+		return err;
+
 	difference = phc_time - phy_time;
 
 	err = ice_ptp_prep_port_adj_eth56g(hw, port, (s64)difference);
@@ -2069,7 +2104,12 @@ static int ice_sync_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 		return err;
 
 	/* Issue the sync to activate the time adjustment */
-	ice_ptp_exec_tmr_cmd(hw);
+	err = ice_ptp_exec_tmr_cmd(hw);
+	if (err) {
+		/* Do not leave the adjustment for a later sync to apply */
+		ice_ptp_one_port_cmd(hw, port, ICE_PTP_NOP);
+		return err;
+	}
 
 	/* Re-capture the timer values to flush the command registers and
 	 * verify that the time was properly adjusted.
@@ -2152,7 +2192,9 @@ int ice_start_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 
 	mutex_lock(ice_hw_to_ptp_lock(hw));
 
-	ice_ptp_src_cmd(hw, ICE_PTP_NOP);
+	err = ice_ptp_src_cmd(hw, ICE_PTP_NOP);
+	if (err)
+		goto err_ptp_unlock;
 
 	err = ice_phy_cfg_parpcs_eth56g(hw, port);
 	if (err)
@@ -2170,8 +2212,22 @@ int ice_start_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 		lo = rd32(hw, GLTSYN_INCVAL_L(tmr_idx));
 		hi = rd32(hw, GLTSYN_INCVAL_H(tmr_idx));
 	} else {
-		lo = rd32(ice_get_primary_hw(pf), GLTSYN_INCVAL_L(tmr_idx));
-		hi = rd32(ice_get_primary_hw(pf), GLTSYN_INCVAL_H(tmr_idx));
+		struct ice_hw *pri_hw;
+
+		/* cleanup.h advises against mixing goto with scoped helpers,
+		 * and this function unwinds the PTP lock with goto below.
+		 */
+		rcu_read_lock();
+		pri_hw = ice_get_primary_hw(pf);
+		if (!pri_hw) {
+			rcu_read_unlock();
+			err = -ENODEV;
+			goto err_ptp_unlock;
+		}
+
+		lo = rd32(pri_hw, GLTSYN_INCVAL_L(tmr_idx));
+		hi = rd32(pri_hw, GLTSYN_INCVAL_H(tmr_idx));
+		rcu_read_unlock();
 	}
 	incval = (u64)hi << 32 | lo;
 
@@ -2183,7 +2239,11 @@ int ice_start_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 	if (err)
 		goto err_ptp_unlock;
 
-	ice_ptp_exec_tmr_cmd(hw);
+	err = ice_ptp_exec_tmr_cmd(hw);
+	if (err) {
+		ice_ptp_one_port_cmd(hw, port, ICE_PTP_NOP);
+		goto err_ptp_unlock;
+	}
 
 	err = ice_sync_phy_timer_eth56g(hw, port);
 	if (err)
@@ -5440,7 +5500,9 @@ static int ice_ptp_tmr_cmd(struct ice_hw *hw, enum ice_ptp_tmr_cmd cmd)
 	int err;
 
 	/* First, prepare the source timer */
-	ice_ptp_src_cmd(hw, cmd);
+	err = ice_ptp_src_cmd(hw, cmd);
+	if (err)
+		return err;
 
 	/* Next, prepare the ports */
 	err = ice_ptp_port_cmd(hw, cmd);
@@ -5453,7 +5515,12 @@ static int ice_ptp_tmr_cmd(struct ice_hw *hw, enum ice_ptp_tmr_cmd cmd)
 	/* Write the sync command register to drive both source and PHY timer
 	 * commands synchronously
 	 */
-	ice_ptp_exec_tmr_cmd(hw);
+	err = ice_ptp_exec_tmr_cmd(hw);
+	if (err) {
+		/* Do not leave the port commands for a later sync to apply */
+		ice_ptp_port_cmd(hw, ICE_PTP_NOP);
+		return err;
+	}
 
 	return 0;
 }
