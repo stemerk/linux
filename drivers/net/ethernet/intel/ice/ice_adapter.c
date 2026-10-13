@@ -78,6 +78,7 @@ static struct ice_adapter *ice_adapter_new(struct pci_dev *pdev)
 	spin_lock_init(&adapter->ports.lock);
 	INIT_LIST_HEAD(&adapter->ports.list);
 	mutex_init(&adapter->ptp_lock);
+	init_rwsem(&adapter->ctrl_pf_lock);
 
 	return adapter;
 }
