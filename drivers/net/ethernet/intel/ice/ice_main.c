@@ -4733,6 +4733,10 @@ static void ice_init_features(struct ice_pf *pf)
 
 static void ice_deinit_features(struct ice_pf *pf)
 {
+	/* A rebuild may enter safe mode after PTP was initialized */
+	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
+		ice_ptp_release(pf);
+
 	if (ice_is_safe_mode(pf))
 		return;
 
@@ -4742,8 +4746,6 @@ static void ice_deinit_features(struct ice_pf *pf)
 	ice_deinit_fdir(pf);
 	if (ice_is_feature_supported(pf, ICE_F_GNSS))
 		ice_gnss_exit(pf);
-	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
-		ice_ptp_release(pf);
 	if (test_bit(ICE_FLAG_DPLL, pf->flags))
 		ice_dpll_deinit(pf);
 	mutex_destroy(&pf->dplls.lock);
