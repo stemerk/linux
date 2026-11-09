@@ -1261,12 +1261,17 @@ static void ice_ptp_tx_tstamp_owner(struct ice_pf *pf)
  *
  * Assumes that the length has already been initialized. Do not call directly,
  * use the ice_ptp_init_tx_* instead.
+ *
+ * The tracker lock is initialized in ice_probe(). Hold it
+ * while publishing the tracker, since ice_ptp_request_ts() may already be
+ * checking tx->init under the same lock.
  */
 static int
 ice_ptp_alloc_tx_tracker(struct ice_ptp_tx *tx)
 {
 	unsigned long *in_use, *stale;
 	struct ice_tx_tstamp *tstamps;
+	unsigned long flags;
 
 	tstamps = kzalloc_objs(*tstamps, tx->len);
 	in_use = bitmap_zalloc(tx->len, GFP_KERNEL);
@@ -1280,15 +1285,15 @@ ice_ptp_alloc_tx_tracker(struct ice_ptp_tx *tx)
 		return -ENOMEM;
 	}
 
-	tx->tstamps = tstamps;
+	spin_lock_irqsave(&tx->lock, flags);
 	tx->in_use = in_use;
 	tx->stale = stale;
 	tx->init = 1;
 	tx->last_ll_ts_idx_read = -1;
 	tx->ll_ts_misses = 0;
 	tx->ll_ts_rearm = false;
-
-	spin_lock_init(&tx->lock);
+	tx->tstamps = tstamps;
+	spin_unlock_irqrestore(&tx->lock, flags);
 
 	return 0;
 }

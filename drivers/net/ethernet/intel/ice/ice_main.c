@@ -5180,6 +5180,15 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	if (!pf)
 		return -ENOMEM;
 
+	/* Tx rings point at the PTP Tx timestamp tracker from creation, so the
+	 * transmit path may take its lock in ice_ptp_request_ts() as soon as
+	 * the netdev is registered, before ice_ptp_init() runs. Initialize the
+	 * lock once here, before any netdev exists, so that it is never
+	 * initialized while another thread may hold it. ice_ll_ts_intr() also
+	 * takes it, in every configuration.
+	 */
+	spin_lock_init(&pf->ptp.port.tx.lock);
+
 	/* initialize Auxiliary index to invalid value */
 	pf->aux_idx = -1;
 
