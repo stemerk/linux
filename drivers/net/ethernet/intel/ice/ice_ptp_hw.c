@@ -5445,6 +5445,23 @@ static int ice_check_phy_tx_tstamp_ready_e830(struct ice_hw *hw)
 }
 
 /**
+ * ice_clear_phy_tstamp_e830 - Clear a timestamp from the E830 PHY
+ * @hw: pointer to the HW struct
+ * @idx: the timestamp index to clear
+ *
+ * The E830_PRTMAC_TS_TX_MEM_VALID_L/H registers are read-only mirrors of the
+ * per-entry valid bits. The valid bit of a timestamp entry is cleared by
+ * reading the corresponding E830_PRTTSYN_TXTIME_L/H registers, so read and
+ * discard the timestamp.
+ */
+static void ice_clear_phy_tstamp_e830(const struct ice_hw *hw, u8 idx)
+{
+	u64 unused_tstamp;
+
+	ice_read_phy_tstamp_e830(hw, idx, &unused_tstamp);
+}
+
+/**
  * ice_ptp_init_phy_e830 - initialize PHY parameters
  * @ptp: pointer to the PTP HW struct
  */
@@ -5848,7 +5865,8 @@ int ice_read_phy_tstamp(struct ice_hw *hw, u8 block, u8 idx, u64 *tstamp)
  * allowing it to be reused for another timestamp in the future.
  *
  * For E822 devices, the block number is the PHY quad to clear from. For E810
- * devices, the block number is the logical port to clear from.
+ * devices, the block number is the logical port to clear from. E830 devices
+ * have a single per-PF timestamp block, so the block number is ignored.
  *
  * This function must only be called on a timestamp index whose valid bit is
  * set according to ice_get_phy_tx_tstamp_ready().
@@ -5858,6 +5876,9 @@ int ice_clear_phy_tstamp(struct ice_hw *hw, u8 block, u8 idx)
 	switch (hw->mac_type) {
 	case ICE_MAC_E810:
 		return ice_clear_phy_tstamp_e810(hw, block, idx);
+	case ICE_MAC_E830:
+		ice_clear_phy_tstamp_e830(hw, idx);
+		return 0;
 	case ICE_MAC_GENERIC:
 		return ice_clear_phy_tstamp_e82x(hw, block, idx);
 	case ICE_MAC_GENERIC_3K_E825:
