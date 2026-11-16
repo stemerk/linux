@@ -66,6 +66,8 @@
 #define ICE_PTP_LINK_FAULT_RESTART_DELAY_NS	(1ULL * NSEC_PER_SEC)
 /* Failed PHY restarts after an E825 parallel fault before giving up */
 #define ICE_PTP_LINK_FAULT_RESTART_TRIES	5
+/* Requests which do not receive a timestamp within this window are dropped */
+#define ICE_PTP_TX_TSTAMP_TIMEOUT_NS	(2LL * NSEC_PER_SEC)
 /* E825 Tx timestamps still pending this long after their frame was submitted
  * for DMA, when the processing pass reading them starts, are taken for a
  * stall of the PHY timestamp block and rejected. This is intentionally a
@@ -86,7 +88,7 @@
 /**
  * struct ice_tx_tstamp - Tracking for a single Tx timestamp
  * @skb: pointer to the SKB for this timestamp request
- * @start: jiffies when the timestamp was first requested
+ * @start_ns: monotonic time when the timestamp was requested
  * @submit_ns: monotonic time when the frame was submitted for DMA, or 0
  * @cached_tstamp: last read timestamp
  * @retained: the SKB was dropped by ice_ptp_drop_tx_tracker_skbs(), and the
@@ -110,7 +112,7 @@
  */
 struct ice_tx_tstamp {
 	struct sk_buff *skb;
-	unsigned long start;
+	u64 start_ns;
 	u64 submit_ns;
 	u64 cached_tstamp;
 	bool retained;

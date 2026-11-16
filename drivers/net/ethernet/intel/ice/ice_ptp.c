@@ -424,6 +424,22 @@ static u64 ice_ptp_extend_40b_ts(struct ice_pf *pf, u64 in_tstamp)
 }
 
 /**
+ * ice_ptp_tx_tstamp_expired - Check if a Tx timestamp request timed out
+ * @start_ns: monotonic time when the timestamp was requested
+ *
+ * The caller must read @start_ns under the tracker lock, as the slot may be
+ * reused concurrently. Compare as signed, so that a start time sampled after
+ * the current time is not treated as expired.
+ *
+ * Return: true if the request has waited longer than
+ * ICE_PTP_TX_TSTAMP_TIMEOUT_NS for the hardware to capture a timestamp.
+ */
+static bool ice_ptp_tx_tstamp_expired(u64 start_ns)
+{
+	return (s64)(ktime_get_ns() - start_ns) > ICE_PTP_TX_TSTAMP_TIMEOUT_NS;
+}
+
+/**
  * ice_ptp_is_tx_tracker_up - Check if Tx tracker is ready for new timestamps
  * @tx: the PTP Tx timestamp tracker to check
  *
@@ -592,7 +608,7 @@ void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 		 * still hold an unread timestamp. Read it before the index is
 		 * reused, however long it has waited.
 		 */
-		if (!time_is_before_jiffies(tx->tstamps[bit].start + 2 * HZ) ||
+		if (!ice_ptp_tx_tstamp_expired(tx->tstamps[bit].start_ns) ||
 		    ice_ptp_tx_slot_retained(tx, bit)) {
 			if (req < 0)
 				req = bit;
@@ -1048,7 +1064,11 @@ static bool ice_ptp_tx_slot_unchanged(struct ice_ptp_tx *tx, u8 idx,
 {
 	lockdep_assert_held(&tx->lock);
 
-	return test_bit(idx, tx->in_use) && tx->tstamps[idx].claim == claim;
+	/* The tracker buffers are detached under the same lock when the
+	 * tracker is released while this slot is being processed.
+	 */
+	return tx->tstamps && test_bit(idx, tx->in_use) &&
+	       tx->tstamps[idx].claim == claim;
 }
 
 /**
@@ -1288,19 +1308,26 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 	for_each_set_bit(idx, in_use, tx->len) {
 		struct skb_shared_hwtstamps shhwtstamps = {};
 		u8 phy_idx = idx + tx->offset;
-		u64 raw_tstamp = 0, submit_ns, tstamp;
+		u64 raw_tstamp = 0, start_ns, submit_ns, tstamp;
 		bool retained, quarantined;
 		bool drop_ts = !link_up;
 		struct sk_buff *skb;
-		unsigned long start;
 		u32 claim, restarts;
 
 		/* Skip a slot released since the snapshot, or released and
 		 * claimed again, by a request made after the snapshot.
 		 */
 		spin_lock_irqsave(&tx->lock, flags);
+		if (!tx->tstamps) {
+			/* Released since the snapshot, see
+			 * ice_ptp_release_tx_tracker().
+			 */
+			spin_unlock_irqrestore(&tx->lock, flags);
+			break;
+		}
 		claim = tx->tstamps[idx].claim;
-		start = tx->tstamps[idx].start;
+		skb = tx->tstamps[idx].skb;
+		start_ns = tx->tstamps[idx].start_ns;
 		retained = tx->tstamps[idx].retained;
 		/* Only a flush which clears its PHY slot releases it */
 		quarantined = ice_ptp_tx_slot_quarantined(tx, idx);
@@ -1312,7 +1339,7 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 		spin_unlock_irqrestore(&tx->lock, flags);
 
 		/* Drop packets which have waited for more than 2 seconds */
-		if (time_is_before_jiffies(start + 2 * HZ)) {
+		if (ice_ptp_tx_tstamp_expired(start_ns)) {
 			drop_ts = true;
 
 			/* Count the number of Tx timestamps that timed out.
@@ -1405,11 +1432,20 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 		/* For PHYs which don't implement a proper timestamp ready
 		 * bitmap, verify that the timestamp value is different
 		 * from the last cached timestamp. If it is not, skip this for
-		 * now assuming it hasn't yet been captured by hardware.
+		 * now assuming it hasn't yet been captured by hardware. The
+		 * tracker may be released meanwhile, so check the cache under
+		 * the lock, with the claim number checked again.
 		 */
-		if (!drop_ts && !tx->has_ready_bitmap &&
-		    raw_tstamp == tx->tstamps[idx].cached_tstamp)
-			continue;
+		if (!drop_ts && !tx->has_ready_bitmap) {
+			bool unchanged;
+
+			spin_lock_irqsave(&tx->lock, flags);
+			unchanged = ice_ptp_tx_slot_unchanged(tx, idx, claim) &&
+				    raw_tstamp == tx->tstamps[idx].cached_tstamp;
+			spin_unlock_irqrestore(&tx->lock, flags);
+			if (unchanged)
+				continue;
+		}
 
 		/* Discard any timestamp value without the valid bit set */
 		if (!(raw_tstamp & ICE_PTP_TS_VALID))
@@ -4281,7 +4317,7 @@ s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 		 * a reference to the skb and the start time to allow discarding old
 		 * requests.
 		 */
-		tx->tstamps[idx].start = jiffies;
+		tx->tstamps[idx].start_ns = ktime_get_ns();
 		tx->tstamps[idx].retained = false;
 		tx->tstamps[idx].submit_ns = 0;
 		tx->tstamps[idx].skb = skb_get(skb);
