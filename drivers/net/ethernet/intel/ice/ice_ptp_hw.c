@@ -2186,11 +2186,47 @@ int ice_stop_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 }
 
 /**
+ * ice_phy_disable_tsu_eth56g - Disable the ETH56G MAC TSU Tx and Rx channels
+ * @hw: pointer to the HW struct
+ * @port: the PHY port
+ *
+ * Set the Tx and Rx TSU mode fields to PHY_MAC_TSU_CFG_MODE_DISABLE, as the
+ * firmware TSU configuration sequence does before programming the TSU, so
+ * that no timestamp state is generated while the PHY timestamp block is
+ * reset. The other TSU configuration fields are left unchanged, and
+ * ice_phy_cfg_mac_eth56g() reprograms the whole register afterwards. If
+ * ice_start_phy_timer_eth56g() fails before that, the TSU stays disabled
+ * until the next successful start, while Tx timestamp requests stay
+ * disabled and the Rx offset is not marked ready.
+ *
+ * Return:
+ * * %0     - success
+ * * %other - failed to access the MAC register
+ */
+static int ice_phy_disable_tsu_eth56g(struct ice_hw *hw, u8 port)
+{
+	u32 val;
+	int err;
+
+	err = ice_read_mac_reg_eth56g(hw, port, PHY_MAC_TSU_CONFIG, &val);
+	if (err)
+		return err;
+
+	FIELD_MODIFY(PHY_MAC_TSU_CFG_TX_MODE_M, &val,
+		     PHY_MAC_TSU_CFG_MODE_DISABLE);
+	FIELD_MODIFY(PHY_MAC_TSU_CFG_RX_MODE_M, &val,
+		     PHY_MAC_TSU_CFG_MODE_DISABLE);
+
+	return ice_write_mac_reg_eth56g(hw, port, PHY_MAC_TSU_CONFIG, val);
+}
+
+/**
  * ice_start_phy_timer_eth56g - Start the PHY clock timer
  * @hw: pointer to the HW struct
  * @port: the PHY port to start
  *
- * Perform a PHY soft reset and then start the clock for the PHY port.
+ * Disable the MAC TSU, perform a PHY soft reset and then start the clock for
+ * the PHY port.
  *
  * This must be done as part of the flow to re-calibrate Tx and Rx
  * timestamping offsets whenever the clock time is initialized or when link
@@ -2198,7 +2234,7 @@ int ice_stop_phy_timer_eth56g(struct ice_hw *hw, u8 port)
  *
  * Return:
  * * %0     - success
- * * %other - PHY read/write failed
+ * * %other - PHY or MAC register read/write failed
  */
 int ice_start_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 {
@@ -2211,6 +2247,10 @@ int ice_start_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 	tmr_idx = ice_get_ptp_src_clock_index(hw);
 
 	err = ice_stop_phy_timer_eth56g(hw, port);
+	if (err)
+		return err;
+
+	err = ice_phy_disable_tsu_eth56g(hw, port);
 	if (err)
 		return err;
 

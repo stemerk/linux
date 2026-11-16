@@ -770,6 +770,7 @@ static inline u64 ice_get_base_incval(struct ice_hw *hw)
 #define PHY_MAC_TSU_CFG_TX_MII_CW_DLY_M	ICE_M(0x1F, 16)
 #define PHY_MAC_TSU_CFG_TX_MII_MK_DLY_M	ICE_M(0x1F, 21)
 #define PHY_MAC_TSU_CFG_BLKS_PER_CLK_M	ICE_M(0x1, 28)
+#define PHY_MAC_TSU_CFG_MODE_DISABLE	0
 #define PHY_MAC_RX_MODULO		0x44
 #define PHY_MAC_RX_OFFSET		0x48
 #define PHY_MAC_RX_OFFSET_M		ICE_M(0xFFFFFF, 0)
