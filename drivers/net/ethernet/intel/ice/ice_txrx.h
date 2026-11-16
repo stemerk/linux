@@ -127,6 +127,7 @@ struct ice_tx_offload_params {
 	u16 cd_l2tag2;
 	u16 cd_gcs_params;
 	u8 header_len;
+	s8 tstamp_idx;
 };
 
 struct ice_ring_stats {

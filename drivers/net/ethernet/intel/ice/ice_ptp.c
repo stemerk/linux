@@ -1089,8 +1089,93 @@ static void ice_ptp_clear_untracked_tstamps(struct ice_ptp_tx *tx,
 }
 
 /**
+ * ice_ptp_tx_tstamp_late - Check whether an E825 Tx timestamp completed late
+ * @pf: Board private structure
+ * @tstamp: the extended timestamp in nanoseconds
+ * @submit_ns: monotonic time when the frame was submitted for DMA, or 0
+ * @pass_ns: monotonic time when the processing pass reading it started
+ *
+ * Measure from the submission of the frame for DMA, see
+ * ice_ptp_tx_submitted(), rather than from the timestamp request, so that the
+ * time spent in the transmit path before the frame reaches the hardware does
+ * not count. Measure up to the start of the processing pass rather than to
+ * the completion, so that the time spent reading the timestamps of the slots
+ * and ports processed before it in the same pass over the sideband queue does
+ * not count. The interval still includes the time the frame waits in the Tx
+ * ring, behind other frames or pause frames, and the interrupt latency. For a
+ * timestamp latched after its port was processed in a pass, it also includes
+ * the rest of that pass, and up to the period of the periodic work for a
+ * timestamp only picked up by its fallback. It is therefore an upper bound
+ * of the time the PHY took to capture the timestamp, and delays outside of
+ * the PHY alone can get a valid timestamp rejected. Compare as signed, so
+ * that a frame submitted after the pass started is not taken for a late one.
+ * A frame whose submission time was not recorded is not checked.
+ *
+ * Return: true if an E825 Tx timestamp was still pending more than
+ * ICE_PTP_TX_TSTAMP_LATE_NS after its frame was submitted for DMA, which
+ * indicates that the PHY timestamp block stalled.
+ */
+static bool ice_ptp_tx_tstamp_late(struct ice_pf *pf, u64 tstamp,
+				   u64 submit_ns, u64 pass_ns)
+{
+	if (!tstamp || !submit_ns || pf->hw.mac_type != ICE_MAC_GENERIC_3K_E825)
+		return false;
+
+	return (s64)(pass_ns - submit_ns) > ICE_PTP_TX_TSTAMP_LATE_NS;
+}
+
+/**
+ * ice_ptp_tx_tstamp_recover - Start recovery after a late E825 Tx timestamp
+ * @ptp_port: the PTP port the timestamp belongs to
+ * @restarts: tx_tstamp_restarts of the port when the timestamp was read
+ *
+ * The PHY timestamp block may be out of sync, so neither the requests in
+ * flight nor new ones can be trusted. Disable new requests, mark the requests
+ * in flight stale and mark the port for recovery, all under tx->lock, as the
+ * PHY restart clears the flags under it. Then queue the recovery work of the
+ * PF right away, rather than leaving it to the periodic work.
+ *
+ * Do nothing if the PHY timestamp block was restarted since the timestamp
+ * was read, as the restart already reset the timestamp state, or within
+ * ICE_PTP_TX_TSTAMP_RECOVERY_COOLDOWN_NS of the last successful recovery,
+ * so that late timestamps caused by Tx load cannot restart the PHY over and
+ * over. Do nothing either while new requests are disabled, as a recovery is
+ * then already pending, or the PHY is stopped, for instance on link-down or
+ * after a parallel fault, and is restarted by the path which stopped it.
+ */
+static void ice_ptp_tx_tstamp_recover(struct ice_ptp_port *ptp_port,
+				      u32 restarts)
+{
+	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
+	struct ice_ptp_tx *tx = &ptp_port->tx;
+	unsigned long flags;
+	bool start;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	start = !tx->disabled && restarts == ptp_port->tx_tstamp_restarts &&
+		(!ptp_port->tx_tstamp_recovered_ns ||
+		 ktime_get_ns() - ptp_port->tx_tstamp_recovered_ns >
+		 ICE_PTP_TX_TSTAMP_RECOVERY_COOLDOWN_NS);
+	if (start) {
+		tx->disabled = true;
+		WRITE_ONCE(ptp_port->tx_tstamp_recovery_pending, true);
+		bitmap_or(tx->stale, tx->stale, tx->in_use, tx->len);
+	}
+	spin_unlock_irqrestore(&tx->lock, flags);
+
+	/* The port reference held by the caller keeps the kworker alive, as
+	 * ice_ptp_release() waits for it before destroying the kworker.
+	 */
+	if (start && READ_ONCE(pf->ptp.state) == ICE_PTP_READY)
+		kthread_queue_work(pf->ptp.kworker,
+				   &pf->ptp.tx_tstamp_recovery_work);
+}
+
+/**
  * ice_ptp_process_tx_tstamp - Process Tx timestamps for a port
  * @tx: the PTP Tx timestamp tracker
+ * @pass_ns: monotonic time when the processing pass started, before the
+ *           timestamps of any port were read
  *
  * Process timestamps captured by the PHY associated with this port. To do
  * this, take a snapshot of the indexes in use, and loop over each index of
@@ -1149,16 +1234,16 @@ static void ice_ptp_clear_untracked_tstamps(struct ice_ptp_tx *tx,
  * the packet will never be sent by hardware and discard it without reading
  * the timestamp register.
  */
-static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
+static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 {
 	DECLARE_BITMAP(in_use, INDEX_PER_PORT_MAX);
 	struct ice_ptp_port *ptp_port;
 	unsigned long flags;
 	u32 tstamp_good = 0;
+	u64 tstamp_ready;
 	u32 last_claim;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
-	u64 tstamp_ready;
 	bool link_up;
 	int err;
 	u8 idx;
@@ -1203,12 +1288,12 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 	for_each_set_bit(idx, in_use, tx->len) {
 		struct skb_shared_hwtstamps shhwtstamps = {};
 		u8 phy_idx = idx + tx->offset;
-		u64 raw_tstamp = 0, tstamp;
+		u64 raw_tstamp = 0, submit_ns, tstamp;
 		bool retained, quarantined;
 		bool drop_ts = !link_up;
 		struct sk_buff *skb;
 		unsigned long start;
-		u32 claim;
+		u32 claim, restarts;
 
 		/* Skip a slot released since the snapshot, or released and
 		 * claimed again, by a request made after the snapshot.
@@ -1338,6 +1423,8 @@ skip_ts_read:
 		}
 		if (!tx->has_ready_bitmap && raw_tstamp)
 			tx->tstamps[idx].cached_tstamp = raw_tstamp;
+		submit_ns = tx->tstamps[idx].submit_ns;
+		restarts = ptp_port->tx_tstamp_restarts;
 		clear_bit(idx, tx->in_use);
 		skb = tx->tstamps[idx].skb;
 		tx->tstamps[idx].skb = NULL;
@@ -1358,6 +1445,15 @@ skip_ts_read:
 
 		/* Extend the timestamp using cached PHC time */
 		tstamp = ice_ptp_extend_40b_ts(pf, raw_tstamp);
+		if (ice_ptp_tx_tstamp_late(pf, tstamp, submit_ns, pass_ns)) {
+			ice_ptp_tx_tstamp_recover(ptp_port, restarts);
+			dev_err_ratelimited(ice_pf_to_dev(pf),
+					    "PTP rejected late Tx timestamp on port %u: raw=0x%010llx extended=%llu\n",
+					    ptp_port->port_num, raw_tstamp,
+					    tstamp);
+			pf->ptp.tx_hwtstamp_discarded++;
+			tstamp = 0;
+		}
 		if (tstamp) {
 			shhwtstamps.hwtstamp = ns_to_ktime(tstamp);
 			ice_trace(tx_tstamp_complete, skb, idx);
@@ -1382,7 +1478,7 @@ static void ice_ptp_release_port_srcu(struct kref *ref)
 	wake_up_var(ref);
 }
 
-static void ice_ptp_tx_tstamp_owner(struct ice_pf *pf)
+static void ice_ptp_tx_tstamp_owner(struct ice_pf *pf, u64 pass_ns)
 {
 	struct ice_port_list *ports = &pf->adapter->ports;
 	struct ice_ptp_port *port;
@@ -1411,7 +1507,7 @@ static void ice_ptp_tx_tstamp_owner(struct ice_pf *pf)
 		 * ice_ptp_kick_tx_tstamp_owner().
 		 */
 		if (mutex_trylock(&port->phy_ts_lock)) {
-			ice_ptp_process_tx_tstamp(tx);
+			ice_ptp_process_tx_tstamp(tx, pass_ns);
 			mutex_unlock(&port->phy_ts_lock);
 		}
 
@@ -1778,6 +1874,63 @@ static void ice_ptp_flush_serviced_tx_trackers(struct ice_pf *pf,
 }
 
 /**
+ * ice_ptp_mark_late_tx_tracker_stale - Mark late timestamp requests stale
+ * @tx: the tracker to mark
+ * @now: the current monotonic time
+ *
+ * Mark the outstanding Tx timestamps whose frames were submitted for DMA more
+ * than ICE_PTP_TX_TSTAMP_LATE_NS before @now stale.
+ */
+static void ice_ptp_mark_late_tx_tracker_stale(struct ice_ptp_tx *tx, u64 now)
+{
+	unsigned long flags;
+	u8 idx;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	if (tx->init) {
+		for_each_set_bit(idx, tx->in_use, tx->len) {
+			u64 submit_ns = tx->tstamps[idx].submit_ns;
+
+			if (submit_ns && (s64)(now - submit_ns) >
+			    ICE_PTP_TX_TSTAMP_LATE_NS)
+				set_bit(idx, tx->stale);
+		}
+	}
+	spin_unlock_irqrestore(&tx->lock, flags);
+}
+
+/**
+ * ice_ptp_mark_all_late_tx_tracker_stale - Mark late requests of all ports
+ * @pf: Board private structure
+ * @now: the start time of the processing pass which follows, see
+ *       ice_ptp_tx_tstamp_late()
+ *
+ * Called by the clock owner when it resumes processing the Tx timestamps of
+ * all the trackers associated with the clock after a rebuild. Mark the
+ * requests which have waited too long for it stale, so that they are not
+ * taken for an out of sync PHY timestamp block. Requests made after the
+ * processing resumed are not affected. Use the start time of the pass, so
+ * that a request not marked stale here is not taken for a late one by it.
+ */
+static void
+ice_ptp_mark_all_late_tx_tracker_stale(struct ice_pf *pf, u64 now)
+{
+	struct ice_port_list *ports = &pf->adapter->ports;
+	struct ice_ptp_port *port;
+	int srcu_idx;
+
+	srcu_idx = srcu_read_lock(&ports->srcu);
+	list_for_each_entry_srcu(port, &ports->list, list_node,
+				 srcu_read_lock_held(&ports->srcu)) {
+		if (!kref_get_unless_zero(&port->ref))
+			continue;
+		ice_ptp_mark_late_tx_tracker_stale(&port->tx, now);
+		kref_put(&port->ref, ice_ptp_release_port_srcu);
+	}
+	srcu_read_unlock(&ports->srcu, srcu_idx);
+}
+
+/**
  * ice_ptp_release_tx_tracker - Release allocated memory for Tx tracker
  * @pf: Board private structure
  * @tx: Tx tracking structure to release
@@ -1942,6 +2095,12 @@ static int ice_ptp_init_tx(struct ice_pf *pf, struct ice_ptp_tx *tx, u8 port)
 		 * is reused.
 		 */
 		tx->round_robin = pf->hw.mac_type == ICE_MAC_E830;
+
+		/* E825 checks how long a Tx timestamp takes after the
+		 * submission of its frame for DMA, see
+		 * ice_ptp_tx_tstamp_late().
+		 */
+		tx->track_submit = pf->hw.mac_type == ICE_MAC_GENERIC_3K_E825;
 	}
 
 	err = ice_ptp_alloc_tx_tracker(tx);
@@ -2318,11 +2477,20 @@ ice_ptp_port_phy_stop_locked(struct ice_ptp_port *ptp_port)
 		err = ice_stop_phy_timer_e82x(hw, port, true);
 		break;
 	case ICE_MAC_GENERIC_3K_E825:
-		/* Disable new Tx timestamp requests */
+		/* Disable new Tx timestamp requests. The path which stopped the
+		 * PHY restarts it, so cancel a pending recovery from late Tx
+		 * timestamps, which would restart it on its own.
+		 */
 		spin_lock_irqsave(&ptp_port->tx.lock, flags);
 		ptp_port->tx.disabled = true;
+		WRITE_ONCE(ptp_port->tx_tstamp_recovery_pending, false);
 		spin_unlock_irqrestore(&ptp_port->tx.lock, flags);
+		ptp_port->tx_tstamp_recovery_tries = 0;
 
+		/* Discard requests which may be bound to invalid timestamps.
+		 * Keep them in use rather than flushing them, as their packets
+		 * may still be latched into the same slots.
+		 */
 		ice_ptp_mark_tx_tracker_stale(&ptp_port->tx);
 
 		err = ice_stop_phy_timer_eth56g(hw, port);
@@ -2490,7 +2658,17 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 
 		/* The restart completes a pending restart after a fault */
 		WRITE_ONCE(ptp_port->link_fault_ns, 0);
+		/* The restart reset the PHY timestamp memory, which completes
+		 * any pending recovery from late Tx timestamps. Clear the flag
+		 * together with re-enabling requests, so that a late timestamp
+		 * detected meanwhile is not lost.
+		 */
+		ptp_port->tx_tstamp_recovery_tries = 0;
 		spin_lock_irqsave(&ptp_port->tx.lock, flags);
+		if (ptp_port->tx_tstamp_recovery_pending)
+			ptp_port->tx_tstamp_recovered_ns = ktime_get_ns();
+		WRITE_ONCE(ptp_port->tx_tstamp_recovery_pending, false);
+		ptp_port->tx_tstamp_restarts++;
 		ptp_port->tx.disabled = false;
 		spin_unlock_irqrestore(&ptp_port->tx.lock, flags);
 
@@ -4015,6 +4193,32 @@ static long ice_ptp_create_clock(struct ice_pf *pf)
 }
 
 /**
+ * ice_ptp_tx_submitted - Record when a timestamped frame is submitted for DMA
+ * @tx: the PTP Tx timestamp tracker the timestamp was requested from
+ * @idx: the timestamp index returned by ice_ptp_request_ts()
+ * @skb: the SKB of the timestamp request
+ *
+ * Called from the transmit path right before the Tx ring tail is written to
+ * hand the frame over to the hardware. E825 measures from this point whether
+ * the PHY timestamp block takes too long to report the timestamp. The slot
+ * may have been released and claimed again since the request, for instance by
+ * a tracker flush, so only record the time if it still holds @skb, which the
+ * transmit path keeps alive.
+ */
+void ice_ptp_tx_submitted(struct ice_ptp_tx *tx, s8 idx, struct sk_buff *skb)
+{
+	u8 slot = idx - tx->offset;
+
+	if (!tx->track_submit)
+		return;
+
+	guard(spinlock_irqsave)(&tx->lock);
+	if (tx->init && slot < tx->len && test_bit(slot, tx->in_use) &&
+	    tx->tstamps[slot].skb == skb)
+		tx->tstamps[slot].submit_ns = ktime_get_ns();
+}
+
+/**
  * ice_ptp_request_ts - Request an available Tx timestamp index
  * @tx: the PTP Tx timestamp tracker to request from
  * @skb: the SKB to associate with this timestamp request
@@ -4079,6 +4283,7 @@ s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 		 */
 		tx->tstamps[idx].start = jiffies;
 		tx->tstamps[idx].retained = false;
+		tx->tstamps[idx].submit_ns = 0;
 		tx->tstamps[idx].skb = skb_get(skb);
 		tx->tstamps[idx].claim = ++tx->last_claim;
 		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
@@ -4103,7 +4308,8 @@ s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 
 void ice_ptp_process_ts(struct ice_pf *pf)
 {
-	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
+	/* Paired with smp_store_release() in ice_ptp_rebuild() */
+	if (smp_load_acquire(&pf->ptp.state) != ICE_PTP_READY)
 		return;
 
 	switch (pf->ptp.tx_interrupt_mode) {
@@ -4112,12 +4318,22 @@ void ice_ptp_process_ts(struct ice_pf *pf)
 		return;
 	case ICE_PTP_TX_INTERRUPT_SELF:
 		/* This device handles its own timestamps */
-		ice_ptp_process_tx_tstamp(&pf->ptp.port.tx);
+		ice_ptp_process_tx_tstamp(&pf->ptp.port.tx, ktime_get_ns());
 		return;
-	case ICE_PTP_TX_INTERRUPT_ALL:
-		/* This device handles timestamps for all ports */
-		ice_ptp_tx_tstamp_owner(pf);
+	case ICE_PTP_TX_INTERRUPT_ALL: {
+		u64 pass_ns = ktime_get_ns();
+
+		/* This device handles timestamps for all ports. It is not
+		 * called before the reset has completed, so this is where
+		 * the processing resumes after a rebuild.
+		 */
+		if (READ_ONCE(pf->ptp.tx_tstamp_resume_stale)) {
+			WRITE_ONCE(pf->ptp.tx_tstamp_resume_stale, false);
+			ice_ptp_mark_all_late_tx_tracker_stale(pf, pass_ns);
+		}
+		ice_ptp_tx_tstamp_owner(pf, pass_ns);
 		return;
+	}
 	default:
 		WARN_ONCE(1, "Unexpected Tx timestamp interrupt mode %u\n",
 			  pf->ptp.tx_interrupt_mode);
@@ -4463,6 +4679,79 @@ static void ice_ptp_restart_after_link_fault(struct ice_pf *pf)
 		port->port_num, err);
 }
 
+/**
+ * ice_ptp_recover_invalid_tx_tstamp - Recover the port after a late Tx timestamp
+ * @pf: Board private structure
+ *
+ * When ice_ptp_tx_tstamp_recover() handles a late Tx timestamp, it disables Tx
+ * timestamp requests on the port, marks the requests in flight stale and
+ * marks recovery pending. Restart the PHY timestamping block of the port,
+ * which resets the PHY timestamp memory and re-enables requests on success.
+ *
+ * Leave the recovery pending while the PF is being reset, suspended or is
+ * otherwise not in its nominal state, which also keeps it from running in the
+ * middle of a rebuild. The periodic work, queued again once the rebuild has
+ * completed, retries it then.
+ *
+ * The recovery stays pending if the restart fails, so the next run of the
+ * periodic work retries it, for up to ICE_PTP_TX_TSTAMP_RECOVERY_TRIES
+ * attempts in total. After that, the recovery is no longer pending and Tx
+ * timestamping stays disabled until the PHY is next restarted, by a link
+ * status event or a rebuild of the clock owner. While the link is down, the
+ * recovery is left to the next link-up.
+ *
+ * Context: called from the periodic work and from the recovery work;
+ * ice_ptp_port_phy_restart() takes the port ps_lock.
+ */
+static void ice_ptp_recover_invalid_tx_tstamp(struct ice_pf *pf)
+{
+	struct ice_ptp_port *port = &pf->ptp.port;
+	int err;
+
+	if (pf->hw.mac_type != ICE_MAC_GENERIC_3K_E825 ||
+	    !READ_ONCE(port->tx_tstamp_recovery_pending))
+		return;
+
+	/* Another PHY restart may have completed the recovery meanwhile */
+	if (!READ_ONCE(port->tx_tstamp_recovery_pending) ||
+	    pf->ptp.state != ICE_PTP_READY || pf->hw.reset_ongoing ||
+	    !ice_pf_state_is_nominal(pf) || !READ_ONCE(port->link_up))
+		return;
+
+	dev_warn_ratelimited(ice_pf_to_dev(pf),
+			     "Recovering invalid PTP Tx timestamp on port %u\n",
+			     port->port_num);
+	err = ice_ptp_port_phy_restart(port);
+	if (!err || ++port->tx_tstamp_recovery_tries <
+		    ICE_PTP_TX_TSTAMP_RECOVERY_TRIES)
+		return;
+
+	/* Give up. Tx timestamping stays disabled until the next restart. */
+	port->tx_tstamp_recovery_tries = 0;
+	scoped_guard(spinlock_irqsave, &port->tx.lock)
+		WRITE_ONCE(port->tx_tstamp_recovery_pending, false);
+	dev_err(ice_pf_to_dev(pf),
+		"Failed to recover invalid PTP Tx timestamp on port %u, err %d; Tx timestamps disabled until the PHY is next restarted\n",
+		port->port_num, err);
+}
+
+/**
+ * ice_ptp_tx_tstamp_recovery_work - Recover the port after a late Tx timestamp
+ * @work: the tx_tstamp_recovery_work of the PF owning the port
+ *
+ * Scheduled by ice_ptp_tx_tstamp_recover() as soon as a late Tx timestamp is
+ * detected. Only performs the recovery, and does not requeue itself, unlike
+ * the periodic work, which is stopped while the PF is reset or suspended.
+ */
+static void ice_ptp_tx_tstamp_recovery_work(struct kthread_work *work)
+{
+	struct ice_ptp *ptp = container_of(work, struct ice_ptp,
+					   tx_tstamp_recovery_work);
+
+	ice_ptp_recover_invalid_tx_tstamp(container_of(ptp, struct ice_pf,
+						       ptp));
+}
+
 static void ice_ptp_periodic_work(struct kthread_work *work)
 {
 	struct ice_ptp *ptp = container_of(work, struct ice_ptp, work.work);
@@ -4477,6 +4766,7 @@ static void ice_ptp_periodic_work(struct kthread_work *work)
 	err = ice_ptp_update_cached_phctime(pf);
 
 	ice_ptp_restart_after_link_fault(pf);
+	ice_ptp_recover_invalid_tx_tstamp(pf);
 
 	ice_ptp_maybe_trigger_tx_interrupt(pf);
 
@@ -4614,6 +4904,7 @@ static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
 		ice_ptp_disable_timestamp_mode(pf);
 
 		kthread_cancel_delayed_work_sync(&ptp->work);
+		kthread_cancel_work_sync(&ptp->tx_tstamp_recovery_work);
 
 		if (hw->mac_type == ICE_MAC_GENERIC)
 			kthread_cancel_delayed_work_sync(&ptp->port.ov_work);
@@ -4887,7 +5178,19 @@ static void __ice_ptp_rebuild(struct ice_pf *pf,
 	WRITE_ONCE(ptp->perout_disable_failed, false);
 
 	ptp->global_prep_pending = false;
-	WRITE_ONCE(ptp->state, ICE_PTP_READY);
+
+	/* The clock owner processes the Tx timestamps of all ports on E825,
+	 * and only resumes once its reset has completed, while the other PFs
+	 * may already request timestamps again. Those which have waited too
+	 * long by then complete late, so have them discarded then, rather
+	 * than taken for an out of sync PHY timestamp block.
+	 */
+	if (pf->hw.mac_type == ICE_MAC_GENERIC_3K_E825 &&
+	    ptp->tx_interrupt_mode == ICE_PTP_TX_INTERRUPT_ALL)
+		WRITE_ONCE(ptp->tx_tstamp_resume_stale, true);
+
+	/* Publish tx_tstamp_resume_stale to ice_ptp_process_ts() */
+	smp_store_release(&ptp->state, ICE_PTP_READY);
 
 	dev_info(ice_pf_to_dev(pf), "PTP reset successful\n");
 	return;
@@ -5149,6 +5452,8 @@ static int ice_ptp_init_work(struct ice_pf *pf, struct ice_ptp *ptp)
 
 	/* Initialize work functions */
 	kthread_init_delayed_work(&ptp->work, ice_ptp_periodic_work);
+	kthread_init_work(&ptp->tx_tstamp_recovery_work,
+			  ice_ptp_tx_tstamp_recovery_work);
 
 	/* Allocate a kworker for handling work required for the ports
 	 * connected to the PTP hardware clock.
@@ -5177,6 +5482,7 @@ static void ice_ptp_deinit_work(struct ice_ptp *ptp)
 		return;
 
 	kthread_cancel_delayed_work_sync(&ptp->work);
+	kthread_cancel_work_sync(&ptp->tx_tstamp_recovery_work);
 	kthread_destroy_worker(ptp->kworker);
 	ptp->kworker = NULL;
 }
@@ -5496,6 +5802,13 @@ void ice_ptp_release(struct ice_pf *pf)
 
 	/* Wait for sibling timestamp and recovery handlers to drop port refs */
 	ice_ptp_cleanup_pf(pf);
+
+	/* The clock owner queues the Tx timestamp recovery work of this PF
+	 * while holding a reference to its port, which ice_ptp_cleanup_pf()
+	 * waited for.
+	 */
+	if (ptp->kworker)
+		kthread_cancel_work_sync(&ptp->tx_tstamp_recovery_work);
 
 	/* The clock owner can queue the offset work through
 	 * ice_ptp_restart_all_phy() until the port is unlinked above, and the

@@ -66,11 +66,28 @@
 #define ICE_PTP_LINK_FAULT_RESTART_DELAY_NS	(1ULL * NSEC_PER_SEC)
 /* Failed PHY restarts after an E825 parallel fault before giving up */
 #define ICE_PTP_LINK_FAULT_RESTART_TRIES	5
+/* E825 Tx timestamps still pending this long after their frame was submitted
+ * for DMA, when the processing pass reading them starts, are taken for a
+ * stall of the PHY timestamp block and rejected. This is intentionally a
+ * stall detection rather than a latency bound: a frame normally gets its
+ * timestamp within microseconds of its DMA submission, and 5 ms is a lot of
+ * time on that scale. 5 ms is the empirical upper bound of the time a valid
+ * timestamp takes. Applications typically allow 10 ms from sending a frame
+ * to receiving its Tx timestamp in userspace. The time includes the time the
+ * frame waits in the Tx ring behind earlier frames or pause frames, and the
+ * interrupt latency.
+ */
+#define ICE_PTP_TX_TSTAMP_LATE_NS	(5LL * NSEC_PER_MSEC)
+/* Failed E825 Tx timestamp recovery attempts before giving up */
+#define ICE_PTP_TX_TSTAMP_RECOVERY_TRIES	5
+/* Minimum time between two E825 Tx timestamp recoveries */
+#define ICE_PTP_TX_TSTAMP_RECOVERY_COOLDOWN_NS	(10ULL * NSEC_PER_SEC)
 
 /**
  * struct ice_tx_tstamp - Tracking for a single Tx timestamp
  * @skb: pointer to the SKB for this timestamp request
  * @start: jiffies when the timestamp was first requested
+ * @submit_ns: monotonic time when the frame was submitted for DMA, or 0
  * @cached_tstamp: last read timestamp
  * @retained: the SKB was dropped by ice_ptp_drop_tx_tracker_skbs(), and the
  *            slot is kept in use until its PHY slot is drained
@@ -94,6 +111,7 @@
 struct ice_tx_tstamp {
 	struct sk_buff *skb;
 	unsigned long start;
+	u64 submit_ns;
 	u64 cached_tstamp;
 	bool retained;
 	u8 drain_tries;
@@ -122,13 +140,17 @@ enum ice_tx_tstamp_work {
  * @init: if true, the tracker is initialized;
  * @disabled: set to true when new Tx timestamp requests are disabled. This
  *            includes during E82X Vernier calibration, and for as long as the
- *            PHY is considered stopped on E825.
+ *            PHY is considered stopped on E825, including after a late Tx
+ *            timestamp until the PHY is restarted. All accesses are
+ *            protected by @lock.
  * @has_ready_bitmap: if true, the hardware has a valid Tx timestamp ready
  *                    bitmap register. If false, fall back to verifying new
  *                    timestamp values against previously cached copy.
  * @round_robin: if true, hand out indexes in round-robin order, so that an
  *               index released without its timestamp being read is reused
  *               as late as possible
+ * @track_submit: if true, record when the frame of each request is submitted
+ *                for DMA, see ice_ptp_tx_submitted()
  * @last_ll_ts_idx_read: index of the last LL TS read by the FW
  * @ll_ts_inhibit: number of flushes in progress, by the clock owner, during
  *                 which no low latency Tx timestamp request may be issued
@@ -140,7 +162,7 @@ enum ice_tx_tstamp_work {
  *              to tell a slot released and claimed again apart
  */
 struct ice_ptp_tx {
-	spinlock_t lock; /* lock protecting in_use bitmap */
+	spinlock_t lock; /* lock protecting timestamp tracker state */
 	struct ice_tx_tstamp *tstamps;
 	unsigned long *in_use;
 	unsigned long *stale;
@@ -151,6 +173,7 @@ struct ice_ptp_tx {
 	u8 disabled : 1;
 	u8 has_ready_bitmap : 1;
 	u8 round_robin : 1;
+	u8 track_submit : 1;
 	s8 last_ll_ts_idx_read;
 	u8 ll_ts_inhibit;
 	unsigned long ll_ts_req_start;
@@ -192,6 +215,15 @@ struct ice_ptp_tx {
  *                 status event comes first, or 0. Accessed without holding
  *                 a lock, with READ_ONCE(), WRITE_ONCE() and cmpxchg64().
  * @link_fault_tries: failed PHY restarts after a parallel fault
+ * @tx_tstamp_recovery_pending: E825 port needs recovery after a late Tx
+ *                              timestamp, cleared by a successful PHY restart,
+ *                              when the PHY is stopped or when the recovery
+ *                              gives up, under @tx.lock
+ * @tx_tstamp_recovery_tries: failed recovery attempts for the pending recovery
+ * @tx_tstamp_restarts: number of successful PHY timestamp block restarts,
+ *                      protected by @tx.lock
+ * @tx_tstamp_recovered_ns: monotonic time of the last successful recovery
+ *                          after a late Tx timestamp, protected by @tx.lock
  * @tx_fifo_busy_cnt: number of times the Tx FIFO was busy
  * @port_num: the port number this structure represents
  * @tx_clk: currently active Tx reference clock source
@@ -207,6 +239,10 @@ struct ice_ptp_port {
 	struct mutex phy_ts_lock; /* see ice_ptp_tx_tstamp_owner() */
 	u64 link_fault_ns;
 	u8 link_fault_tries;
+	bool tx_tstamp_recovery_pending;
+	u8 tx_tstamp_recovery_tries;
+	u32 tx_tstamp_restarts;
+	u64 tx_tstamp_recovered_ns;
 	u8 tx_fifo_busy_cnt;
 	u8 port_num;
 	enum ice_e825c_ref_clk tx_clk;
@@ -288,8 +324,14 @@ struct ice_ptp_pin_desc {
  *              and the timestamp mode updates and periodic work queueing,
  *              against ice_ptp_release()
  * @tx_interrupt_mode: the TX interrupt mode for the PTP clock
+ * @tx_tstamp_resume_stale: set by the E825 clock owner on rebuild, to mark
+ *                          the outstanding Tx timestamps of all ports which
+ *                          have waited too long stale once it processes
+ *                          them again
  * @port: data for the PHY port initialization procedure
  * @work: delayed work function for periodic tasks
+ * @tx_tstamp_recovery_work: work recovering the port after a late E825 Tx
+ *                           timestamp
  * @cached_phc_time: a cached copy of the PHC time for timestamp extension
  * @cached_phc_jiffies: jiffies when cached_phc_time was last updated
  * @kworker: kwork thread for handling periodic work
@@ -320,7 +362,9 @@ struct ice_ptp_pin_desc {
  * @tx_hwtstamp_flushed: number of Tx skbs flushed due to interface closed, or
  *                       because PTP could not be recovered after a reset
  * @tx_hwtstamp_discarded: number of Tx skbs discarded due to cached PHC time
- *                         being too old to correctly extend timestamp
+ *                         being too old to correctly extend timestamp, or, on
+ *                         E825, due to the timestamp still being pending too
+ *                         long after its frame was submitted for DMA
  * @late_cached_phc_updates: number of times cached PHC update is late
  * @tspll_locked: last observed TSPLL lock state on E825 owner PFs.
  *	Written by the PTP periodic worker after polling the TSPLL and
@@ -337,8 +381,10 @@ struct ice_ptp {
 	bool global_prep_pending;
 	struct mutex state_lock; /* see @state_lock above */
 	enum ice_ptp_tx_interrupt tx_interrupt_mode;
+	bool tx_tstamp_resume_stale;
 	struct ice_ptp_port port;
 	struct kthread_delayed_work work;
+	struct kthread_work tx_tstamp_recovery_work;
 	u64 cached_phc_time;
 	unsigned long cached_phc_jiffies;
 	struct kthread_worker *kworker;
@@ -398,6 +444,7 @@ void ice_ptp_restore_timestamp_mode(struct ice_pf *pf);
 
 void ice_ptp_extts_event(struct ice_pf *pf);
 s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb);
+void ice_ptp_tx_submitted(struct ice_ptp_tx *tx, s8 idx, struct sk_buff *skb);
 void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx);
 bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx);
 void ice_ptp_process_ts(struct ice_pf *pf);
@@ -439,6 +486,10 @@ ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 {
 	return -1;
 }
+
+static inline void ice_ptp_tx_submitted(struct ice_ptp_tx *tx, s8 idx,
+					struct sk_buff *skb)
+{ }
 
 static inline void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 { }

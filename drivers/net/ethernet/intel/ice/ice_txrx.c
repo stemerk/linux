@@ -1512,9 +1512,13 @@ ice_tx_map(struct ice_tx_ring *tx_ring, struct ice_tx_buf *first,
 
 	ice_maybe_stop_tx(tx_ring, DESC_NEEDED);
 
-	/* notify HW of packet */
+	/* notify HW of packet. Do not defer it for a timestamped frame whose
+	 * submission for DMA is tracked, so that it is known.
+	 */
 	kick = __netdev_tx_sent_queue(txring_txq(tx_ring), first->bytecount,
-				      netdev_xmit_more());
+				      netdev_xmit_more() &&
+				      !((first->tx_flags & ICE_TX_FLAGS_TSYN) &&
+					tx_ring->tx_tstamps->track_submit));
 	if (!kick)
 		return;
 
@@ -1560,6 +1564,12 @@ ice_tx_map(struct ice_tx_ring *tx_ring, struct ice_tx_buf *first,
 		writel(j, tstamp_ring->tail);
 	} else {
 ring_kick:
+		/* Frames with a launch time are not submitted for transmission
+		 * right away, so their submission time is not recorded.
+		 */
+		if (first->tx_flags & ICE_TX_FLAGS_TSYN)
+			ice_ptp_tx_submitted(tx_ring->tx_tstamps,
+					     off->tstamp_idx, first->skb);
 		writel(i, tx_ring->tail);
 	}
 	return;
@@ -2139,6 +2149,7 @@ ice_tstamp(struct ice_tx_ring *tx_ring, struct sk_buff *skb,
 	off->cd_qw1 |= (u64)(ICE_TX_DESC_DTYPE_CTX |
 			     (ICE_TX_CTX_DESC_TSYN << ICE_TXD_CTX_QW1_CMD_S) |
 			     ((u64)idx << ICE_TXD_CTX_QW1_TSO_LEN_S));
+	off->tstamp_idx = idx;
 	first->tx_flags |= ICE_TX_FLAGS_TSYN;
 }
 
