@@ -5462,6 +5462,30 @@ static void ice_clear_phy_tstamp_e830(const struct ice_hw *hw, u8 idx)
 }
 
 /**
+ * ice_clear_stale_phy_tstamp_e830 - Clear a timestamp left in a free E830 slot
+ * @hw: pointer to the HW struct
+ * @idx: the timestamp index about to be handed out
+ *
+ * A timestamp can be latched into a slot after the slot was released, for
+ * instance when its request was flushed while the packet was still in
+ * flight. Clear it before the slot is reused, so that it is not reported for
+ * the next packet. The E830 timestamp block is accessed with plain register
+ * reads, so this may be called from atomic context.
+ */
+static void ice_clear_stale_phy_tstamp_e830(const struct ice_hw *hw, u8 idx)
+{
+	u32 valid;
+
+	if (idx < 32)
+		valid = rd32(hw, E830_PRTMAC_TS_TX_MEM_VALID_L) & BIT(idx);
+	else
+		valid = rd32(hw, E830_PRTMAC_TS_TX_MEM_VALID_H) & BIT(idx - 32);
+
+	if (valid)
+		ice_clear_phy_tstamp_e830(hw, idx);
+}
+
+/**
  * ice_ptp_init_phy_e830 - initialize PHY parameters
  * @ptp: pointer to the PTP HW struct
  */
@@ -5886,6 +5910,25 @@ int ice_clear_phy_tstamp(struct ice_hw *hw, u8 block, u8 idx)
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+/**
+ * ice_clear_stale_phy_tstamp - Clear a timestamp left in a free slot
+ * @hw: pointer to the HW struct
+ * @block: the block the slot belongs to
+ * @idx: the timestamp index about to be handed out
+ *
+ * Called with the Tx tracker lock held, from the transmit path before a
+ * timestamp index is handed out. Only E830 is handled. Its timestamp block is
+ * accessed with plain register reads, which do not sleep, and its timestamp
+ * memory is never reset on init or rebuild. Do nothing on the other devices,
+ * whose timestamp blocks are accessed through the sideband queue, which may
+ * sleep.
+ */
+void ice_clear_stale_phy_tstamp(struct ice_hw *hw, u8 block, u8 idx)
+{
+	if (hw->mac_type == ICE_MAC_E830)
+		ice_clear_stale_phy_tstamp_e830(hw, idx);
 }
 
 /**

@@ -68,6 +68,7 @@
  * @retained: the SKB was dropped by ice_ptp_drop_tx_tracker_skbs(), and the
  *            slot is kept in use until its PHY slot is drained
  * @drain_tries: number of attempts to drain a retained slot
+ * @claim: claim number of the request, see &ice_ptp_tx.last_claim
  *
  * This structure tracks a single timestamp request. The SKB pointer is
  * provided when initiating a request. The start time is used to ensure that
@@ -89,6 +90,7 @@ struct ice_tx_tstamp {
 	u64 cached_tstamp;
 	bool retained;
 	u8 drain_tries;
+	u32 claim;
 };
 
 /**
@@ -117,12 +119,18 @@ enum ice_tx_tstamp_work {
  * @has_ready_bitmap: if true, the hardware has a valid Tx timestamp ready
  *                    bitmap register. If false, fall back to verifying new
  *                    timestamp values against previously cached copy.
+ * @round_robin: if true, hand out indexes in round-robin order, so that an
+ *               index released without its timestamp being read is reused
+ *               as late as possible
  * @last_ll_ts_idx_read: index of the last LL TS read by the FW
  * @ll_ts_inhibit: number of flushes in progress, by the clock owner, during
  *                 which no low latency Tx timestamp request may be issued
  * @ll_ts_req_start: jiffies when the last low latency request was issued
  * @ll_ts_misses: low latency requests in a row which found no new timestamp
  * @ll_ts_rearm: a Tx timestamp interrupt or a restart asked for a request
+ * @next_idx: index to start searching from when @round_robin is set
+ * @last_claim: claim number of the last request, incremented for each request
+ *              to tell a slot released and claimed again apart
  */
 struct ice_ptp_tx {
 	spinlock_t lock; /* lock protecting in_use bitmap */
@@ -135,11 +143,14 @@ struct ice_ptp_tx {
 	u8 init : 1;
 	u8 disabled : 1;
 	u8 has_ready_bitmap : 1;
+	u8 round_robin : 1;
 	s8 last_ll_ts_idx_read;
 	u8 ll_ts_inhibit;
 	unsigned long ll_ts_req_start;
 	u8 ll_ts_misses;
 	bool ll_ts_rearm;
+	u8 next_idx;
+	u32 last_claim;
 };
 
 /* Quad and port information for initializing timestamp blocks */

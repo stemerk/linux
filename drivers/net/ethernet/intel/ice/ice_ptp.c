@@ -1031,11 +1031,71 @@ bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 }
 
 /**
+ * ice_ptp_tx_slot_unchanged - Check that a slot still holds the same request
+ * @tx: the PTP Tx timestamp tracker
+ * @idx: the slot index
+ * @claim: the claim number of the request
+ *
+ * The slot may be released, for instance by the clock owner flushing the
+ * tracker on rebuild, and claimed by a new request while its timestamp is
+ * processed without the tracker lock held. Must be called with the tracker
+ * lock held.
+ *
+ * Return: true if the slot is still in use by the request with @claim.
+ */
+static bool ice_ptp_tx_slot_unchanged(struct ice_ptp_tx *tx, u8 idx,
+				      u32 claim)
+{
+	lockdep_assert_held(&tx->lock);
+
+	return test_bit(idx, tx->in_use) && tx->tstamps[idx].claim == claim;
+}
+
+/**
+ * ice_ptp_clear_untracked_tstamps - Clear timestamps left in free slots
+ * @tx: the PTP Tx timestamp tracker
+ * @tstamp_ready: the Tx timestamp ready bitmap of the block
+ *
+ * A timestamp can be latched into a slot which is no longer in use, after
+ * its request was flushed or timed out, or by a previous driver instance, as
+ * the E830 timestamp memory is never reset. Nothing reads it until the slot
+ * is reused, and its ready bit keeps the periodic work triggering the Tx
+ * timestamp interrupt. Clear such timestamps under the tracker lock, so that
+ * no slot is claimed meanwhile. The caller has seen their ready bits set, so
+ * clear them without reading the valid bits again.
+ */
+static void ice_ptp_clear_untracked_tstamps(struct ice_ptp_tx *tx,
+					    u64 tstamp_ready)
+{
+	struct ice_ptp_port *ptp_port = container_of(tx, struct ice_ptp_port,
+						     tx);
+	struct ice_hw *hw = &ptp_port_to_pf(ptp_port)->hw;
+	unsigned long flags;
+	u8 idx;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	if (!tx->init) {
+		spin_unlock_irqrestore(&tx->lock, flags);
+		return;
+	}
+	for (idx = 0; idx < tx->len; idx++) {
+		u8 phy_idx = idx + tx->offset;
+
+		if (tstamp_ready & BIT_ULL(phy_idx) &&
+		    !test_bit(idx, tx->in_use))
+			ice_clear_phy_tstamp(hw, tx->block, phy_idx);
+	}
+	spin_unlock_irqrestore(&tx->lock, flags);
+}
+
+/**
  * ice_ptp_process_tx_tstamp - Process Tx timestamps for a port
  * @tx: the PTP Tx timestamp tracker
  *
  * Process timestamps captured by the PHY associated with this port. To do
- * this, loop over each index with a waiting skb.
+ * this, take a snapshot of the indexes in use, and loop over each index of
+ * the snapshot whose request is still the same, performing the following
+ * steps:
  *
  * If a given index has a valid timestamp, perform the following steps:
  *
@@ -1049,14 +1109,25 @@ bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
  *
  * Note that we do not hold the tracking lock while reading the Tx timestamp.
  * This is because reading the timestamp requires taking a mutex that might
- * sleep.
+ * sleep. E830 is the exception: its timestamp block is accessed with plain
+ * register reads, so it clears the timestamps left in free slots under the
+ * lock, and reads the timestamp of each slot in use under the lock as well.
+ * Reading an E830 timestamp clears it, so the read must not consume the
+ * timestamp of a request which claimed the slot again meanwhile.
  *
  * The only place where we set in_use is when a new timestamp is initiated
  * with a slot index. This is only called in the hard xmit routine where an
- * SKB has a request flag set. The only places where we clear this bit is this
- * function, or during teardown when the Tx timestamp tracker is being
- * removed. A timestamp index will never be re-used until the in_use bit for
- * that index is cleared.
+ * SKB has a request flag set. Besides this function, the bit is cleared when
+ * the tracker is flushed, for instance by the clock owner on rebuild, and
+ * when a low latency request completes or times out. The index may then be
+ * claimed again while this function processes it without the lock. Each
+ * request gets a new claim number, and the snapshot records the last one
+ * handed out. A request with a later claim number was made after the snapshot
+ * and the ready bitmap read, and is left to the next run. The claim number of
+ * each request is checked again before its slot is released. The low latency
+ * completion does not use claim numbers. It runs under the lock, and a flush
+ * abandons the low latency request in flight first, so that its completion
+ * cannot complete a request which claimed the slot again.
  *
  * If a Tx thread starts a new timestamp, we might not begin processing it
  * right away but we will notice it at the end when we re-queue the task.
@@ -1080,9 +1151,11 @@ bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
  */
 static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 {
+	DECLARE_BITMAP(in_use, INDEX_PER_PORT_MAX);
 	struct ice_ptp_port *ptp_port;
 	unsigned long flags;
 	u32 tstamp_good = 0;
+	u32 last_claim;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
 	u64 tstamp_ready;
@@ -1097,6 +1170,20 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 	if (!tx->init)
 		return;
 
+	/* Snapshot the slots in use and the last claim number before reading
+	 * the ready bitmap. A slot claimed afterwards may have had a stale
+	 * timestamp cleared by ice_ptp_request_ts() after the ready bitmap was
+	 * read, and must not be judged by it.
+	 */
+	spin_lock_irqsave(&tx->lock, flags);
+	bitmap_copy(in_use, tx->in_use, tx->len);
+	last_claim = tx->last_claim;
+	spin_unlock_irqrestore(&tx->lock, flags);
+
+	/* E830 also clears the timestamps left in free slots below */
+	if (bitmap_empty(in_use, tx->len) && hw->mac_type != ICE_MAC_E830)
+		return;
+
 	/* Read the Tx ready status first */
 	if (tx->has_ready_bitmap) {
 		err = ice_get_phy_tx_tstamp_ready(hw, tx->block, &tstamp_ready);
@@ -1107,31 +1194,40 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 	/* Drop packets if the link went down */
 	link_up = ptp_port->link_up;
 
-	for_each_set_bit(idx, tx->in_use, tx->len) {
+	/* The E830 timestamp block is accessed with plain register reads,
+	 * which may be done under the tracker lock.
+	 */
+	if (hw->mac_type == ICE_MAC_E830)
+		ice_ptp_clear_untracked_tstamps(tx, tstamp_ready);
+
+	for_each_set_bit(idx, in_use, tx->len) {
 		struct skb_shared_hwtstamps shhwtstamps = {};
 		u8 phy_idx = idx + tx->offset;
 		u64 raw_tstamp = 0, tstamp;
 		bool retained, quarantined;
 		bool drop_ts = !link_up;
 		struct sk_buff *skb;
+		unsigned long start;
+		u32 claim;
 
-		/* Paired with smp_mb__before_atomic() in ice_ptp_request_ts()
-		 * to ensure ordering the in_use bitmap and the indexed fields
-		 * in the tstamps array.
+		/* Skip a slot released since the snapshot, or released and
+		 * claimed again, by a request made after the snapshot.
 		 */
-		smp_rmb();
-
-		retained = tx->tstamps[idx].retained;
-
-		/* Only a flush which clears its PHY slot releases it */
 		spin_lock_irqsave(&tx->lock, flags);
+		claim = tx->tstamps[idx].claim;
+		start = tx->tstamps[idx].start;
+		retained = tx->tstamps[idx].retained;
+		/* Only a flush which clears its PHY slot releases it */
 		quarantined = ice_ptp_tx_slot_quarantined(tx, idx);
-		spin_unlock_irqrestore(&tx->lock, flags);
-		if (quarantined)
+		if (!test_bit(idx, tx->in_use) ||
+		    (s32)(claim - last_claim) > 0 || quarantined) {
+			spin_unlock_irqrestore(&tx->lock, flags);
 			continue;
+		}
+		spin_unlock_irqrestore(&tx->lock, flags);
 
 		/* Drop packets which have waited for more than 2 seconds */
-		if (time_is_before_jiffies(tx->tstamps[idx].start + 2 * HZ)) {
+		if (time_is_before_jiffies(start + 2 * HZ)) {
 			drop_ts = true;
 
 			/* Count the number of Tx timestamps that timed out.
@@ -1160,7 +1256,26 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 
 		ice_trace(tx_tstamp_fw_req, tx->tstamps[idx].skb, idx);
 
-		err = ice_read_phy_tstamp(hw, tx->block, phy_idx, &raw_tstamp);
+		/* Reading an E830 timestamp clears it, and E830 processes its
+		 * timestamps while the clock owner may flush its tracker on
+		 * rebuild. Read it under the lock, with the claim number
+		 * checked again, so that the timestamp of a request claiming
+		 * the slot meanwhile is not consumed. The E830 timestamp block
+		 * is accessed with plain register reads.
+		 */
+		if (hw->mac_type == ICE_MAC_E830) {
+			spin_lock_irqsave(&tx->lock, flags);
+			if (!ice_ptp_tx_slot_unchanged(tx, idx, claim)) {
+				spin_unlock_irqrestore(&tx->lock, flags);
+				continue;
+			}
+			err = ice_read_phy_tstamp(hw, tx->block, phy_idx,
+						  &raw_tstamp);
+			spin_unlock_irqrestore(&tx->lock, flags);
+		} else {
+			err = ice_read_phy_tstamp(hw, tx->block, phy_idx,
+						  &raw_tstamp);
+		}
 		if (err && !drop_ts)
 			continue;
 
@@ -1172,7 +1287,7 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 		 */
 		if (err && retained) {
 			spin_lock_irqsave(&tx->lock, flags);
-			quarantined = test_bit(idx, tx->in_use) &&
+			quarantined = ice_ptp_tx_slot_unchanged(tx, idx, claim) &&
 				      ++tx->tstamps[idx].drain_tries ==
 				      ICE_PTP_TX_DRAIN_TRIES;
 			spin_unlock_irqrestore(&tx->lock, flags);
@@ -1192,7 +1307,7 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 			}
 
 			spin_lock_irqsave(&tx->lock, flags);
-			if (test_bit(idx, tx->in_use)) {
+			if (ice_ptp_tx_slot_unchanged(tx, idx, claim)) {
 				clear_bit(idx, tx->in_use);
 				clear_bit(idx, tx->stale);
 			}
@@ -1217,6 +1332,10 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 
 skip_ts_read:
 		spin_lock_irqsave(&tx->lock, flags);
+		if (!ice_ptp_tx_slot_unchanged(tx, idx, claim)) {
+			spin_unlock_irqrestore(&tx->lock, flags);
+			continue;
+		}
 		if (!tx->has_ready_bitmap && raw_tstamp)
 			tx->tstamps[idx].cached_tstamp = raw_tstamp;
 		clear_bit(idx, tx->in_use);
@@ -1690,9 +1809,13 @@ static void ice_ptp_clear_tx_tracker_tstamps(struct ice_pf *pf,
 		 * look new for a request on the fresh tracker. Keep the
 		 * slot in use and retained, so that the first pass once
 		 * PTP is READY reads and drops it, and quarantine takes
-		 * over if it cannot be drained.
+		 * over if it cannot be drained. Claim the slot with the
+		 * newest claim number: the zero claim of a fresh tracker
+		 * compares newer than the last claim once the counter
+		 * passes 2^31, and the slot would never be drained then.
 		 */
 		guard(spinlock_irqsave)(&tx->lock);
+		tx->tstamps[idx].claim = ++tx->last_claim;
 		set_bit(idx, tx->in_use);
 		tx->tstamps[idx].retained = true;
 		tx->tstamps[idx].drain_tries = 0;
@@ -1754,6 +1877,12 @@ static int ice_ptp_init_tx(struct ice_pf *pf, struct ice_ptp_tx *tx, u8 port)
 		 * last read timestamp.
 		 */
 		tx->has_ready_bitmap = pf->hw.mac_type != ICE_MAC_E810;
+
+		/* The E830 timestamp memory is never reset, so a timestamp
+		 * latched into a released slot is only cleared when the slot
+		 * is reused.
+		 */
+		tx->round_robin = pf->hw.mac_type == ICE_MAC_E830;
 	}
 
 	err = ice_ptp_alloc_tx_tracker(tx);
@@ -3742,13 +3871,28 @@ s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 		return -1;
 	}
 
-	/* Find and set the first available index */
+	/* Find and set the first available index, starting after the last one
+	 * handed out in round-robin mode, or after the last one read by the
+	 * firmware in low latency mode.
+	 */
 	idx = find_next_zero_bit(tx->in_use, tx->len,
+				 tx->round_robin ? tx->next_idx :
 				 tx->last_ll_ts_idx_read + 1);
 	if (idx == tx->len)
 		idx = find_first_zero_bit(tx->in_use, tx->len);
 
 	if (idx < tx->len) {
+		/* A timestamp may have been latched into the slot after it was
+		 * released without its timestamp being read, for instance by
+		 * a flush or a timeout. Clear it, so that it is not reported
+		 * for this request. This cannot catch a timestamp latched
+		 * after the slot is handed out, which round-robin allocation
+		 * makes unlikely.
+		 */
+		ice_clear_stale_phy_tstamp(&pf->hw, tx->block,
+					   idx + tx->offset);
+		tx->next_idx = idx + 1;
+
 		/* We got a valid index that no other thread could have set. Store
 		 * a reference to the skb and the start time to allow discarding old
 		 * requests.
@@ -3756,10 +3900,12 @@ s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 		tx->tstamps[idx].start = jiffies;
 		tx->tstamps[idx].retained = false;
 		tx->tstamps[idx].skb = skb_get(skb);
+		tx->tstamps[idx].claim = ++tx->last_claim;
 		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
 		clear_bit(idx, tx->stale);
-		/* Ensure index is setup before marking it as used */
-		smp_mb__before_atomic();
+		/* ice_ptp_process_tx_tstamp() samples the slot under the
+		 * tracker lock
+		 */
 		set_bit(idx, tx->in_use);
 		ice_trace(tx_tstamp_request, skb, idx);
 	}
