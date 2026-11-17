@@ -3705,6 +3705,7 @@ void ice_ptp_release(struct ice_pf *pf)
 	if (pf->ptp.state != ICE_PTP_READY) {
 		mutex_destroy(&pf->ptp.port.ps_lock);
 		ice_ptp_cleanup_pf(pf);
+		ice_ptp_cleanup_adapter(pf);
 		/* Unregister only once no sibling PF can reach pf->ptp.clock
 		 * through adapter->ctrl_pf any more.
 		 */
