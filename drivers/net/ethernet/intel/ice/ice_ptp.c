@@ -4389,6 +4389,13 @@ err_unlock:
  * ice_ptp_init_work - Initialize PTP work threads
  * @pf: Board private structure
  * @ptp: PF PTP structure
+ *
+ * Allocate the kworker and initialize the periodic work function. The
+ * periodic work is not queued here. ice_ptp_init() queues it once the PTP
+ * state is set to ICE_PTP_READY, but PHC operations may queue it through
+ * ice_ptp_reset_cached_phctime() as soon as the clock is registered, while
+ * the state is still ICE_PTP_INITIALIZING. The work does nothing unless PTP
+ * is READY.
  */
 static int ice_ptp_init_work(struct ice_pf *pf, struct ice_ptp *ptp)
 {
@@ -4407,10 +4414,25 @@ static int ice_ptp_init_work(struct ice_pf *pf, struct ice_ptp *ptp)
 
 	ptp->kworker = kworker;
 
-	/* Start periodic work going */
-	kthread_queue_delayed_work(ptp->kworker, &ptp->work, 0);
-
 	return 0;
+}
+
+/**
+ * ice_ptp_deinit_work - Stop the periodic work and destroy the PTP kworker
+ * @ptp: PF PTP structure
+ *
+ * Call only once the PTP clock is unregistered, or was never registered, as
+ * PHC operations may queue the periodic work through
+ * ice_ptp_reset_cached_phctime() until then.
+ */
+static void ice_ptp_deinit_work(struct ice_ptp *ptp)
+{
+	if (!ptp->kworker)
+		return;
+
+	kthread_cancel_delayed_work_sync(&ptp->work);
+	kthread_destroy_worker(ptp->kworker);
+	ptp->kworker = NULL;
 }
 
 /**
@@ -4500,13 +4522,20 @@ void ice_ptp_init(struct ice_pf *pf)
 
 	ice_ptp_init_tx_interrupt_mode(pf);
 
+	/* PHC operations may queue the periodic work as soon as the clock is
+	 * registered, so create the kworker first.
+	 */
+	err = ice_ptp_init_work(pf, ptp);
+	if (err)
+		goto err_exit;
+
 	/* If this function owns the clock hardware, it must allocate and
 	 * configure the PTP clock device to represent it.
 	 */
 	if (ice_pf_src_tmr_owned(pf)) {
 		err = ice_ptp_init_owner(pf);
 		if (err)
-			goto err_exit;
+			goto err_release_clock;
 
 		/* Publish the control PF only once the source clock has
 		 * been programmed. Secondary PFs take a published
@@ -4533,7 +4562,7 @@ void ice_ptp_init(struct ice_pf *pf)
 
 	err = ice_ptp_setup_pf(pf);
 	if (err)
-		goto err_exit;
+		goto err_release_clock;
 
 	err = ice_ptp_init_port(pf, &ptp->port);
 	if (err)
@@ -4566,9 +4595,8 @@ void ice_ptp_init(struct ice_pf *pf)
 
 	WRITE_ONCE(ptp->state, ICE_PTP_READY);
 
-	err = ice_ptp_init_work(pf, ptp);
-	if (err)
-		goto err_exit;
+	/* Start periodic work now that the state is READY */
+	kthread_queue_delayed_work(ptp->kworker, &ptp->work, 0);
 
 	dev_info(ice_pf_to_dev(pf), "PTP init successful\n");
 	return;
@@ -4576,13 +4604,15 @@ void ice_ptp_init(struct ice_pf *pf)
 err_clean_pf:
 	mutex_destroy(&ptp->port.ps_lock);
 	ice_ptp_cleanup_pf(pf);
-err_exit:
+err_release_clock:
 	ice_ptp_cleanup_adapter(pf);
 	/* If we registered a PTP clock, release it */
 	if (pf->ptp.clock) {
 		ptp_clock_unregister(ptp->clock);
 		WRITE_ONCE(pf->ptp.clock, NULL);
 	}
+	ice_ptp_deinit_work(ptp);
+err_exit:
 	/* Keep ICE_PTP_UNINIT state to avoid ambiguity at driver unload
 	 * and to avoid duplicated resources release.
 	 */
@@ -4644,23 +4674,19 @@ void ice_ptp_release(struct ice_pf *pf)
 	 */
 	ice_ptp_release_tx_tracker(pf, &ptp->port.tx);
 
-	if (ptp->kworker) {
-		kthread_destroy_worker(ptp->kworker);
-		ptp->kworker = NULL;
-	}
-
 	/* Unregister only once no sibling PF can reach ptp->clock through
 	 * adapter->ctrl_pf any more.
 	 */
 	ice_ptp_cleanup_adapter(pf);
-	if (!ptp->clock)
-		return;
+	if (ptp->clock) {
+		if (was_ready)
+			ice_ptp_disable_all_perout(pf);
 
-	if (was_ready)
-		ice_ptp_disable_all_perout(pf);
+		ptp_clock_unregister(ptp->clock);
+		WRITE_ONCE(ptp->clock, NULL);
 
-	ptp_clock_unregister(ptp->clock);
-	WRITE_ONCE(ptp->clock, NULL);
+		dev_info(ice_pf_to_dev(pf), "Removed PTP clock\n");
+	}
 
-	dev_info(ice_pf_to_dev(pf), "Removed PTP clock\n");
+	ice_ptp_deinit_work(ptp);
 }
