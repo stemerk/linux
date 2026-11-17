@@ -224,7 +224,11 @@ void ice_process_health_status_event(struct ice_pf *pf, struct ice_rq_event_info
 	cmd = libie_aq_raw(&event->desc);
 	count = le16_to_cpu(cmd->health_status_count);
 
-	if (count > (event->buf_len / sizeof(*health_info))) {
+	/* Only the elements within the received message are valid. msg_buf is
+	 * reused across events, so anything beyond msg_len is left over from
+	 * an earlier one.
+	 */
+	if (count > (event->msg_len / sizeof(*health_info))) {
 		dev_err(ice_pf_to_dev(pf), "Received a health status event with invalid element count\n");
 		return;
 	}
