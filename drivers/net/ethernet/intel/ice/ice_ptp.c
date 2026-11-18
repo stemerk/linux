@@ -456,6 +456,21 @@ ice_ptp_is_tx_tracker_up(struct ice_ptp_tx *tx)
 	return tx->init && !tx->disabled;
 }
 
+/**
+ * ice_ptp_disable_tx_tracker - Close timestamp admission before PHY changes
+ * @tx: the PTP Tx timestamp tracker
+ *
+ * Mark the tracker disabled under tx->lock, so ice_ptp_request_ts() rejects
+ * new requests. Requests check readiness and claim a slot under the same
+ * lock, so any request admitted earlier is visible in the tracker before
+ * the caller marks it stale or resets timestamp state.
+ */
+static void ice_ptp_disable_tx_tracker(struct ice_ptp_tx *tx)
+{
+	scoped_guard(spinlock_irqsave, &tx->lock)
+		tx->disabled = true;
+}
+
 #define ICE_PTP_TX_DRAIN_TRIES	3
 
 /**
@@ -2499,7 +2514,6 @@ ice_ptp_port_phy_stop_locked(struct ice_ptp_port *ptp_port)
 	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
 	u8 port = ptp_port->port_num;
 	struct ice_hw *hw = &pf->hw;
-	unsigned long flags;
 	int err;
 
 	switch (hw->mac_type) {
@@ -2517,10 +2531,10 @@ ice_ptp_port_phy_stop_locked(struct ice_ptp_port *ptp_port)
 		 * PHY restarts it, so cancel a pending recovery from late Tx
 		 * timestamps, which would restart it on its own.
 		 */
-		spin_lock_irqsave(&ptp_port->tx.lock, flags);
-		ptp_port->tx.disabled = true;
-		WRITE_ONCE(ptp_port->tx_tstamp_recovery_pending, false);
-		spin_unlock_irqrestore(&ptp_port->tx.lock, flags);
+		scoped_guard(spinlock_irqsave, &ptp_port->tx.lock) {
+			ptp_port->tx.disabled = true;
+			WRITE_ONCE(ptp_port->tx_tstamp_recovery_pending, false);
+		}
 		ptp_port->tx_tstamp_recovery_tries = 0;
 
 		/* Discard requests which may be bound to invalid timestamps.
@@ -2623,7 +2637,6 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
 	u8 port = ptp_port->port_num;
 	struct ice_hw *hw = &pf->hw;
-	unsigned long flags;
 	int err;
 
 	if (!ptp_port->link_up)
@@ -2650,9 +2663,7 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 		kthread_cancel_delayed_work_sync(&ptp_port->ov_work);
 
 		/* Disable Tx timestamps until PHY calibration completes */
-		spin_lock_irqsave(&ptp_port->tx.lock, flags);
-		ptp_port->tx.disabled = true;
-		spin_unlock_irqrestore(&ptp_port->tx.lock, flags);
+		ice_ptp_disable_tx_tracker(&ptp_port->tx);
 		ptp_port->tx_fifo_busy_cnt = 0;
 
 		/* Start the PHY timer in Vernier mode */
@@ -2673,9 +2684,7 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 		 * the timer, so we ensure that new requests are disabled
 		 * here.
 		 */
-		spin_lock_irqsave(&ptp_port->tx.lock, flags);
-		ptp_port->tx.disabled = true;
-		spin_unlock_irqrestore(&ptp_port->tx.lock, flags);
+		ice_ptp_disable_tx_tracker(&ptp_port->tx);
 
 		ice_ptp_mark_tx_tracker_stale(&ptp_port->tx);
 
@@ -2700,13 +2709,14 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 		 * detected meanwhile is not lost.
 		 */
 		ptp_port->tx_tstamp_recovery_tries = 0;
-		spin_lock_irqsave(&ptp_port->tx.lock, flags);
-		if (ptp_port->tx_tstamp_recovery_pending)
-			ptp_port->tx_tstamp_recovered_ns = ktime_get_ns();
-		WRITE_ONCE(ptp_port->tx_tstamp_recovery_pending, false);
-		ptp_port->tx_tstamp_restarts++;
-		ptp_port->tx.disabled = false;
-		spin_unlock_irqrestore(&ptp_port->tx.lock, flags);
+		scoped_guard(spinlock_irqsave, &ptp_port->tx.lock) {
+			if (ptp_port->tx_tstamp_recovery_pending)
+				ptp_port->tx_tstamp_recovered_ns =
+					ktime_get_ns();
+			WRITE_ONCE(ptp_port->tx_tstamp_recovery_pending, false);
+			ptp_port->tx_tstamp_restarts++;
+			ptp_port->tx.disabled = false;
+		}
 
 		break;
 	default:
