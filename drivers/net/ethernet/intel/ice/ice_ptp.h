@@ -269,6 +269,7 @@ struct ice_ptp_pin_desc {
  *                       interface
  * @ll_proxy_reset_requested: a PF reset was requested for a stuck low latency
  *                            interface, and EXEC has not been seen clear since
+ * @perout_disable_failed: a periodic output could not be disabled during a
  *	reset, which the rebuild is expected to recover from
  * @extts_rqs: cached external timestamp requests
  * @info: structure defining PTP hardware capabilities
@@ -310,6 +311,7 @@ struct ice_ptp {
 	struct ptp_perout_request perout_rqs[GLTSYN_TGT_H_IDX_MAX];
 	u8 ll_proxy_stuck_runs;
 	bool ll_proxy_reset_requested;
+	bool perout_disable_failed;
 	struct ptp_extts_request extts_rqs[GLTSYN_EVNT_H_IDX_MAX];
 	struct ptp_clock_info info;
 	struct ptp_clock *clock;

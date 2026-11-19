@@ -2559,16 +2559,19 @@ static int ice_ptp_write_perout(struct ice_hw *hw, unsigned int chan,
 
 	u8 tmr_idx = hw->func_caps.ts_func_info.tmr_index_owned;
 	u32 val = 0;
+	int err = 0;
 
 	/* 0. Reset mode & out_en in AUX_OUT */
 	wr32(hw, GLTSYN_AUX_OUT(chan, tmr_idx), 0);
 
 	if (hw->mac_type == ICE_MAC_GENERIC_3K_E825) {
-		int err;
-
-		/* Enable/disable CGU 1PPS output for E825C */
+		/* Enable/disable CGU 1PPS output for E825C. The CGU is behind
+		 * the sideband queue, which is not usable during or after a
+		 * failed reset. Still disable the output in the timer and GPIO
+		 * registers then, and report the error.
+		 */
 		err = ice_tspll_cfg_pps_out_e825c(hw, !!period);
-		if (err)
+		if (err && period)
 			return err;
 	}
 
@@ -2609,7 +2612,7 @@ static int ice_ptp_write_perout(struct ice_hw *hw, unsigned int chan,
 	wr32(hw, GLGEN_GPIO_CTL(gpio_pin), val);
 	ice_flush(hw);
 
-	return 0;
+	return err;
 }
 
 /**
@@ -2685,18 +2688,61 @@ static int ice_ptp_cfg_perout(struct ice_pf *pf, struct ptp_perout_request *rq,
 /**
  * ice_ptp_disable_all_perout - Disable all currently configured outputs
  * @pf: Board private structure
+ * @final: the outputs are not enabled again afterwards
  *
  * Disable all currently configured clock outputs. This is necessary before
  * certain changes to the PTP hardware clock. Use ice_ptp_enable_all_perout to
  * re-enable the clocks again.
  */
-static void ice_ptp_disable_all_perout(struct ice_pf *pf)
+static void ice_ptp_disable_all_perout(struct ice_pf *pf, bool final)
 {
-	for (unsigned int i = 0; i < pf->ptp.info.n_per_out; i++)
-		if (pf->ptp.perout_rqs[i].period.sec ||
-		    pf->ptp.perout_rqs[i].period.nsec)
-			ice_ptp_cfg_perout(pf, &pf->ptp.perout_rqs[i],
-					   false);
+	for (unsigned int i = 0; i < pf->ptp.info.n_per_out; i++) {
+		int err;
+
+		if (!pf->ptp.perout_rqs[i].period.sec &&
+		    !pf->ptp.perout_rqs[i].period.nsec)
+			continue;
+
+		err = ice_ptp_cfg_perout(pf, &pf->ptp.perout_rqs[i], false);
+		if (!err)
+			continue;
+
+		/* The sideband queue is busy once the reset OICR has arrived,
+		 * which is before ice_ptp_prepare_for_reset() runs for an
+		 * EMPR, or a CORER or GLOBR started by the firmware or another
+		 * PF. A successful rebuild enables the output again, so only
+		 * record the failure then. ice_ptp_report_perout_disable()
+		 * warns if the reset or the PTP rebuild fails.
+		 */
+		if (pf->hw.reset_ongoing && !final) {
+			WRITE_ONCE(pf->ptp.perout_disable_failed, true);
+			dev_dbg(ice_pf_to_dev(pf),
+				"Failed to disable periodic output %u during reset, err %d\n",
+				i, err);
+		} else {
+			dev_warn(ice_pf_to_dev(pf),
+				 "Failed to disable periodic output %u, err %d\n",
+				 i, err);
+		}
+	}
+}
+
+/**
+ * ice_ptp_report_perout_disable - Warn about outputs left enabled on reset
+ * @pf: Board private structure
+ *
+ * Called when a reset, or the PTP rebuild after it, fails. The periodic
+ * outputs are then not enabled again, so a failure to disable one of them
+ * during the reset leaves it in an unknown state.
+ */
+static void ice_ptp_report_perout_disable(struct ice_pf *pf)
+{
+	if (!READ_ONCE(pf->ptp.perout_disable_failed))
+		return;
+
+	WRITE_ONCE(pf->ptp.perout_disable_failed, false);
+	dev_warn(ice_pf_to_dev(pf),
+		 "Periodic outputs may still be enabled after a failed reset\n");
 }
 
 /**
@@ -2853,7 +2899,7 @@ ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
 	mutex_lock(ice_hw_to_ptp_lock(hw));
 
 	/* Disable periodic outputs */
-	ice_ptp_disable_all_perout(pf);
+	ice_ptp_disable_all_perout(pf, false);
 
 	err = ice_ptp_write_init(pf, &ts64);
 	mutex_unlock(ice_hw_to_ptp_lock(hw));
@@ -2921,7 +2967,7 @@ static int ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	mutex_lock(ice_hw_to_ptp_lock(hw));
 
 	/* Disable periodic outputs */
-	ice_ptp_disable_all_perout(pf);
+	ice_ptp_disable_all_perout(pf, false);
 
 	err = ice_ptp_write_adj(pf, delta);
 
@@ -4092,7 +4138,7 @@ static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
 	ice_ptp_release_tx_tracker(pf, &pf->ptp.port.tx);
 
 	/* Disable periodic outputs */
-	ice_ptp_disable_all_perout(pf);
+	ice_ptp_disable_all_perout(pf, false);
 
 	src_tmr = ice_get_ptp_src_clock_index(&pf->hw);
 
@@ -4252,6 +4298,7 @@ static void __ice_ptp_rebuild(struct ice_pf *pf,
 	}
 
 	ice_ptp_restart_tx_drain(&ptp->port.tx);
+	WRITE_ONCE(ptp->perout_disable_failed, false);
 
 	ptp->global_prep_pending = false;
 	WRITE_ONCE(ptp->state, ICE_PTP_READY);
@@ -4265,6 +4312,7 @@ err:
 	/* Nothing processes Tx timestamps in ERROR, drop the accepted ones */
 	ice_ptp_flush_serviced_tx_trackers(pf, false);
 
+	ice_ptp_report_perout_disable(pf);
 	dev_err(ice_pf_to_dev(pf), "PTP reset failed %d\n", err);
 }
 
@@ -4302,6 +4350,8 @@ void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 void ice_ptp_reset_failed(struct ice_pf *pf)
 {
 	guard(mutex)(&pf->ptp.state_lock);
+
+	ice_ptp_report_perout_disable(pf);
 
 	/* PFR only stops this PF's timestamping, the clock is left running */
 	if (READ_ONCE(pf->ptp.state) == ICE_PTP_READY)
@@ -4630,6 +4680,11 @@ void ice_ptp_init(struct ice_pf *pf)
 
 	WRITE_ONCE(ptp->state, ICE_PTP_INITIALIZING);
 
+	/* struct ice_pf survives a devlink reload. Do not report a failure
+	 * recorded by the previous instance.
+	 */
+	WRITE_ONCE(ptp->perout_disable_failed, false);
+
 	if (hw->lane_num < 0) {
 		err = hw->lane_num;
 		goto err_exit;
@@ -4843,7 +4898,7 @@ void ice_ptp_release(struct ice_pf *pf)
 	ice_ptp_cleanup_adapter(pf);
 	if (ptp->clock) {
 		if (was_ready)
-			ice_ptp_disable_all_perout(pf);
+			ice_ptp_disable_all_perout(pf, true);
 
 		ptp_clock_unregister(ptp->clock);
 		WRITE_ONCE(ptp->clock, NULL);
