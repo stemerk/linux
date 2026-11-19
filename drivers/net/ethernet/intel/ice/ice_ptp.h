@@ -113,6 +113,8 @@ enum ice_tx_tstamp_work {
  *                    bitmap register. If false, fall back to verifying new
  *                    timestamp values against previously cached copy.
  * @last_ll_ts_idx_read: index of the last LL TS read by the FW
+ * @ll_ts_inhibit: number of flushes in progress, by the clock owner, during
+ *                 which no low latency Tx timestamp request may be issued
  */
 struct ice_ptp_tx {
 	spinlock_t lock; /* lock protecting in_use bitmap */
@@ -126,6 +128,7 @@ struct ice_ptp_tx {
 	u8 disabled : 1;
 	u8 has_ready_bitmap : 1;
 	s8 last_ll_ts_idx_read;
+	u8 ll_ts_inhibit;
 };
 
 /* Quad and port information for initializing timestamp blocks */

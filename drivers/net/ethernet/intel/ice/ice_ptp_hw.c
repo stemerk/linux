@@ -4637,6 +4637,29 @@ static int ice_write_phy_reg_e810(struct ice_hw *hw, u32 addr, u32 val)
 }
 
 /**
+ * ice_ptp_ll_proxy_check_idle - Check that the low latency interface is idle
+ * @hw: pointer to the HW struct
+ *
+ * ATQBAL_FLAGS_INTR_IN_PROGRESS may be cleared while a Tx timestamp request
+ * still executes, when the request is abandoned after a reset or a lost
+ * completion, or when a previous command timed out. In each case the firmware
+ * already had at least REG_LL_PROXY_H_TIMEOUT_US to finish it. Do not write a
+ * new command over it, as the firmware could complete the old one in its
+ * place, and do not wait for it either, as it is not expected to finish.
+ *
+ * Context: must hold the atqbal_wq lock.
+ * Return: 0 if the interface is idle, -EBUSY otherwise.
+ */
+static int ice_ptp_ll_proxy_check_idle(struct ice_hw *hw)
+{
+	if (!(rd32(hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC))
+		return 0;
+
+	ice_debug(hw, ICE_DBG_PTP, "Low latency interface still busy\n");
+	return -EBUSY;
+}
+
+/**
  * ice_read_phy_tstamp_ll_e810 - Read a PHY timestamp registers through the FW
  * @hw: pointer to the HW struct
  * @idx: the timestamp index to read
@@ -4660,6 +4683,12 @@ ice_read_phy_tstamp_ll_e810(struct ice_hw *hw, u8 idx, u8 *hi, u32 *lo)
 	err = wait_event_interruptible_locked_irq(params->atqbal_wq,
 						  !(params->atqbal_flags &
 						    ATQBAL_FLAGS_INTR_IN_PROGRESS));
+	if (err) {
+		spin_unlock_irq(&params->atqbal_wq.lock);
+		return err;
+	}
+
+	err = ice_ptp_ll_proxy_check_idle(hw);
 	if (err) {
 		spin_unlock_irq(&params->atqbal_wq.lock);
 		return err;
@@ -4898,6 +4927,12 @@ static int ice_ptp_prep_phy_adj_ll_e810(struct ice_hw *hw, s32 adj)
 		return err;
 	}
 
+	err = ice_ptp_ll_proxy_check_idle(hw);
+	if (err) {
+		spin_unlock_irq(&params->atqbal_wq.lock);
+		return err;
+	}
+
 	wr32(hw, REG_LL_PROXY_L, adj);
 	val = FIELD_PREP(REG_LL_PROXY_H_PHY_TMR_CMD_M, REG_LL_PROXY_H_PHY_TMR_CMD_ADJ) |
 	      FIELD_PREP(REG_LL_PROXY_H_PHY_TMR_IDX_M, tmr_idx) | REG_LL_PROXY_H_EXEC;
@@ -4986,6 +5021,12 @@ static int ice_ptp_prep_phy_incval_ll_e810(struct ice_hw *hw, u64 incval)
 	err = wait_event_interruptible_locked_irq(params->atqbal_wq,
 						  !(params->atqbal_flags &
 						    ATQBAL_FLAGS_INTR_IN_PROGRESS));
+	if (err) {
+		spin_unlock_irq(&params->atqbal_wq.lock);
+		return err;
+	}
+
+	err = ice_ptp_ll_proxy_check_idle(hw);
 	if (err) {
 		spin_unlock_irq(&params->atqbal_wq.lock);
 		return err;

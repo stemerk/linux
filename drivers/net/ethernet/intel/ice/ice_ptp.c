@@ -421,7 +421,7 @@ void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
 	struct sk_buff *skb;
 	struct ice_pf *pf;
 
-	if (!tx->init)
+	if (!tx->init || tx->ll_ts_inhibit)
 		return;
 
 	ptp_port = container_of(tx, struct ice_ptp_port, tx);
@@ -441,9 +441,18 @@ void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
 		return;
 	}
 
-	ice_trace(tx_tstamp_fw_req, tx->tstamps[idx].skb, idx);
-
 	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
+
+	/* An abandoned request may still be executing, see
+	 * ice_ptp_abort_ll_ts_req(). Do not overwrite it, the next Tx timestamp
+	 * interrupt retries.
+	 */
+	if (rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC) {
+		spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+		return;
+	}
+
+	ice_trace(tx_tstamp_fw_req, tx->tstamps[idx].skb, idx);
 
 	params->atqbal_flags |= ATQBAL_FLAGS_INTR_IN_PROGRESS;
 
@@ -453,6 +462,73 @@ void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
 	     REG_LL_PROXY_H_EXEC);
 	tx->last_ll_ts_idx_read = idx;
 
+	spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+}
+
+/**
+ * ice_ptp_end_ll_ts_req_locked - Mark the low latency request as finished
+ * @hw: pointer to the HW struct
+ * @unfinished: the firmware did not finish the request, which is abandoned
+ *
+ * Clear ATQBAL_FLAGS_INTR_IN_PROGRESS and wake up the threads waiting to use
+ * the low latency interface. An abandoned request cannot be cancelled, and
+ * the firmware may still finish it. Every user of the interface therefore
+ * checks that REG_LL_PROXY_H_EXEC is clear before it writes a new command,
+ * and fails instead of overwriting the request if it is not. If the firmware
+ * never finishes the request, the interface stays unusable until a device
+ * reset reinitializes the register, but the driver no longer waits for it
+ * without a bound.
+ *
+ * Context: must hold the atqbal_wq lock.
+ */
+static void ice_ptp_end_ll_ts_req_locked(struct ice_hw *hw, bool unfinished)
+{
+	struct ice_e810_params *params = &hw->ptp.phy.e810;
+
+	lockdep_assert_held(&params->atqbal_wq.lock);
+
+	if (unfinished)
+		dev_warn_ratelimited(ice_hw_to_dev(hw),
+				     "Abandoning unfinished low latency Tx timestamp request\n");
+
+	params->atqbal_flags &= ~ATQBAL_FLAGS_INTR_IN_PROGRESS;
+	wake_up_locked(&params->atqbal_wq);
+}
+
+/**
+ * ice_ptp_abort_ll_ts_req - Abandon an in-flight low latency Tx TS request
+ * @pf: Board private structure
+ *
+ * Give the firmware up to REG_LL_PROXY_H_TIMEOUT_US to finish an in-flight
+ * low latency Tx timestamp request, then clear ATQBAL_FLAGS_INTR_IN_PROGRESS
+ * and wake up the waiters. A device reset drops the request, and the
+ * completion interrupt does not reach ice_ptp_complete_tx_single_tstamp()
+ * once the tracker is released, so the flag would otherwise never be
+ * cleared and the next low latency interface access would block forever.
+ * If the firmware did not finish the request, it stays in REG_LL_PROXY_H, see
+ * ice_ptp_end_ll_ts_req_locked().
+ */
+static void ice_ptp_abort_ll_ts_req(struct ice_pf *pf)
+{
+	struct ice_e810_params *params = &pf->hw.ptp.phy.e810;
+	struct ice_hw *hw = &pf->hw;
+	unsigned long flags;
+	u32 val;
+
+	if (hw->mac_type != ICE_MAC_E810 ||
+	    !hw->dev_caps.ts_dev_info.ts_ll_int_read)
+		return;
+
+	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
+	if (params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS) {
+		bool unfinished;
+
+		unfinished = read_poll_timeout_atomic(rd32, val,
+						      !FIELD_GET(REG_LL_PROXY_H_EXEC, val),
+						      10, REG_LL_PROXY_H_TIMEOUT_US,
+						      false, hw, REG_LL_PROXY_H);
+		ice_ptp_end_ll_ts_req_locked(hw, unfinished);
+	}
 	spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
 }
 
@@ -482,13 +558,19 @@ void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 	dev = ice_pf_to_dev(pf);
 	params = &pf->hw.ptp.phy.e810;
 
-	ice_trace(tx_tstamp_fw_done, tx->tstamps[idx].skb, idx);
-
 	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
 
-	if (!(params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS))
-		dev_dbg(dev, "%s: low latency interrupt request not in progress?\n",
+	/* The request may have been abandoned by a reset. The proxy registers
+	 * then do not hold a timestamp for tx->last_ll_ts_idx_read.
+	 */
+	if (!(params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS)) {
+		spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+		dev_dbg(dev, "%s: low latency interrupt request not in progress\n",
 			__func__);
+		return;
+	}
+
+	ice_trace(tx_tstamp_fw_done, tx->tstamps[idx].skb, idx);
 
 	/* Read the low 32 bit value */
 	raw_tstamp = rd32(&pf->hw, REG_LL_PROXY_L);
@@ -507,6 +589,14 @@ void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 		dev_err(ice_pf_to_dev(pf), "Failed to get the Tx tstamp - FW not ready");
 		return;
 	}
+
+	/* A reset drops the request in flight, and the proxy registers then do
+	 * not hold a timestamp, but ice_ll_ts_intr() may run again before
+	 * ice_ptp_rebuild() abandons the request. Only consume a timestamp
+	 * while PTP is READY.
+	 */
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
+		return;
 
 	/* High 8 bit value of the TS is on the bits 16:23 */
 	raw_tstamp |= ((u64)FIELD_GET(REG_LL_PROXY_H_TS_HIGH, reg_ll_high)) << 32;
@@ -859,6 +949,35 @@ ice_ptp_mark_tx_tracker_stale(struct ice_ptp_tx *tx)
 }
 
 /**
+ * ice_ptp_flush_port_tx_tracker - Flush the Tx tracker of a port on the clock
+ * @port: the port, which may belong to another PF
+ *
+ * On E810, the flush reads the timestamps through the low latency interface
+ * of the PF owning the port. Its request in flight, if any, was lost in the
+ * reset, and its own ice_ptp_rebuild(), which runs independently of the
+ * clock owner's, may not have abandoned it yet. That PF may also be READY
+ * still, so keep it from issuing a new request, which the flush would have
+ * to wait for, from before the abort until the flush is done.
+ */
+static void ice_ptp_flush_port_tx_tracker(struct ice_ptp_port *port)
+{
+	struct ice_pf *pf = ptp_port_to_pf(port);
+	struct ice_ptp_tx *tx = &port->tx;
+
+	/* A count rather than a flag, so that overlapping flushes of the same
+	 * tracker do not end each other's inhibition.
+	 */
+	scoped_guard(spinlock_irqsave, &tx->lock)
+		tx->ll_ts_inhibit++;
+
+	ice_ptp_abort_ll_ts_req(pf);
+	ice_ptp_flush_tx_tracker(pf, tx);
+
+	scoped_guard(spinlock_irqsave, &tx->lock)
+		tx->ll_ts_inhibit--;
+}
+
+/**
  * ice_ptp_flush_all_tx_tracker - Flush all timestamp trackers on this clock
  * @pf: Board private structure
  *
@@ -877,7 +996,7 @@ ice_ptp_flush_all_tx_tracker(struct ice_pf *pf)
 				 srcu_read_lock_held(&ports->srcu)) {
 		if (!kref_get_unless_zero(&port->ref))
 			continue;
-		ice_ptp_flush_tx_tracker(ptp_port_to_pf(port), &port->tx);
+		ice_ptp_flush_port_tx_tracker(port);
 		kref_put(&port->ref, ice_ptp_release_port_srcu);
 	}
 	srcu_read_unlock(&ports->srcu, srcu_idx);
@@ -901,6 +1020,13 @@ ice_ptp_release_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 
 	/* wait for potentially outstanding interrupt to complete */
 	synchronize_irq(pf->oicr_irq.virq);
+	if (pf->hw.dev_caps.ts_dev_info.ts_ll_int_read)
+		synchronize_irq(pf->ll_ts_irq.virq);
+
+	/* The flush reads timestamps through the low latency interface, and
+	 * the completion of a request in flight no longer clears the flag.
+	 */
+	ice_ptp_abort_ll_ts_req(pf);
 
 	ice_ptp_flush_tx_tracker(pf, tx);
 
@@ -3291,6 +3417,9 @@ void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 		dev_err(ice_pf_to_dev(pf), "PTP was not initialized\n");
 		goto err;
 	}
+
+	/* The reset is complete, any low latency request in flight is lost */
+	ice_ptp_abort_ll_ts_req(pf);
 
 	if (ice_pf_src_tmr_owned(pf) && reset_type != ICE_RESET_PFR) {
 		err = ice_ptp_rebuild_owner(pf);
