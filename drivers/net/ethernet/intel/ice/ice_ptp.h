@@ -141,6 +141,8 @@ struct ice_ptp_tx {
 #define INDEX_PER_QUAD			64
 #define INDEX_PER_PORT_E82X		16
 #define INDEX_PER_PORT			64
+/* Largest number of timestamp indexes of a port of any model */
+#define INDEX_PER_PORT_MAX		INDEX_PER_PORT
 
 /**
  * struct ice_ptp_port - data used to initialize an external port for PTP
@@ -259,7 +261,8 @@ struct ice_ptp_pin_desc {
  * @tx_hwtstamp_good: number of completed Tx timestamp requests
  * @tx_hwtstamp_skipped: number of Tx time stamp requests skipped
  * @tx_hwtstamp_timeouts: number of Tx skbs discarded with no time stamp
- * @tx_hwtstamp_flushed: number of Tx skbs flushed due to interface closed
+ * @tx_hwtstamp_flushed: number of Tx skbs flushed due to interface closed, or
+ *                       because PTP could not be recovered after a reset
  * @tx_hwtstamp_discarded: number of Tx skbs discarded due to cached PHC time
  *                         being too old to correctly extend timestamp
  * @late_cached_phc_updates: number of times cached PHC update is late
