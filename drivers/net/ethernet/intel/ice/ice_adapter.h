@@ -45,6 +45,10 @@ struct ice_port_list {
  * @cgu_synce_lock: Mutex serializing changes of the CGU registers R10 and R11,
  *                  which all PFs reach. Used on E825C devices.
  * @ptp_lock: Protect access to the PTP hardware Clock.
+ * @cgu_r9_lock: Mutex serializing read-modify-writes of the CGU register R9,
+ *               which holds both TSPLL configuration and the 1PPS output
+ *               enable. Held only across CGU accesses, so that it can be
+ *               taken with the PTP hardware lock held.
  * @ctrl_pf_lock: Protect control PF lifetime for sleepable users
  * @ctrl_pf: Control PF of the adapter
  * @ports: Ports list
@@ -63,6 +67,9 @@ struct ice_adapter {
 
 	/* Protects access to the PTP Hardware Clock */
 	struct mutex ptp_lock;
+
+	/* Serialize changes of the CGU register R9 */
+	struct mutex cgu_r9_lock;
 
 	struct rw_semaphore ctrl_pf_lock;
 	struct ice_pf __rcu *ctrl_pf;

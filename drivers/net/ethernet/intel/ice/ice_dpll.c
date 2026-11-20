@@ -2988,7 +2988,9 @@ ice_dpll_tspll_state_on_dpll_set(const struct dpll_pin *pin, void *pin_priv,
 	tp = &pf->dplls.tspll;
 	/* Serialize multi-register TSPLL reconfiguration with restart path. */
 	mutex_lock(&pf->dplls.lock);
-	ret = ice_tspll_set_cfg(&pf->hw, ICE_TSPLL_FREQ_156_250, clk_src);
+	scoped_guard(mutex, &pf->adapter->cgu_r9_lock)
+		ret = ice_tspll_set_cfg(&pf->hw, ICE_TSPLL_FREQ_156_250,
+					clk_src);
 	if (!ret || ret == -EAGAIN) {
 		enum dpll_lock_status new_state;
 

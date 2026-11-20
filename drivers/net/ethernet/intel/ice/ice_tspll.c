@@ -514,6 +514,7 @@ static int ice_tspll_dis_sticky_bits_e825c(struct ice_hw *hw)
  * @hw: pointer to the HW struct
  * @enable: true to enable 1PPS output, false to disable it
  *
+ * Context: Called under adapter->cgu_r9_lock
  * Return: 0 on success, other negative error code when CGU read/write failed.
  */
 int ice_tspll_cfg_pps_out_e825c(struct ice_hw *hw, bool enable)
@@ -670,6 +671,7 @@ int ice_tspll_get_clk_src(struct ice_hw *hw, enum ice_clk_src *clk_src)
  *
  * Configure CGU with new clock source and clock frequency settings.
  *
+ * Context: Called under adapter->cgu_r9_lock
  * Return:
  * * 0 - OK
  * * negative - error
@@ -695,6 +697,7 @@ int ice_tspll_set_cfg(struct ice_hw *hw, enum ice_tspll_freq clk_freq,
  *
  * Initialize the Clock Generation Unit of the E82X/E825 device.
  *
+ * Context: Called under adapter->cgu_r9_lock
  * Return: 0 on success, other error codes when failed to read/write/cfg CGU.
  */
 int ice_tspll_init(struct ice_hw *hw)

@@ -2551,6 +2551,7 @@ static void ice_ptp_enable_all_extts(struct ice_pf *pf)
  * @start: target time to start periodic output
  * @period: target period
  *
+ * Context: Acquires adapter->cgu_r9_lock on E825.
  * Return: 0 on success, negative error code otherwise
  */
 static int ice_ptp_write_perout(struct ice_hw *hw, unsigned int chan,
@@ -2564,25 +2565,14 @@ static int ice_ptp_write_perout(struct ice_hw *hw, unsigned int chan,
 	/* 0. Reset mode & out_en in AUX_OUT */
 	wr32(hw, GLTSYN_AUX_OUT(chan, tmr_idx), 0);
 
-	if (hw->mac_type == ICE_MAC_GENERIC_3K_E825) {
-		/* Enable/disable CGU 1PPS output for E825C. The CGU is behind
-		 * the sideband queue, which is not usable during or after a
-		 * failed reset. Still disable the output in the timer and GPIO
-		 * registers then, and report the error.
-		 */
-		err = ice_tspll_cfg_pps_out_e825c(hw, !!period);
-		if (err && period)
-			return err;
-	}
-
-	/* 1. Write perout with half of required period value.
-	 * HW toggles output when source clock hits the TGT and then adds
+	/* HW toggles output when source clock hits the TGT and then adds
 	 * GLTSYN_CLKO value to the target, so it ends up with 50% duty cycle.
 	 */
 	period >>= 1;
 
 	/* For proper operation, GLTSYN_CLKO must be larger than clock tick and
-	 * period has to fit in 32 bit register.
+	 * period has to fit in 32 bit register. Check before the E825 CGU 1PPS
+	 * output is enabled, which nothing would disable on failure.
 	 */
 #define MIN_PULSE 3
 	if (!!period && (period <= MIN_PULSE || period > U32_MAX)) {
@@ -2591,6 +2581,21 @@ static int ice_ptp_write_perout(struct ice_hw *hw, unsigned int chan,
 		return -EIO;
 	}
 
+	if (hw->mac_type == ICE_MAC_GENERIC_3K_E825) {
+		struct ice_pf *pf = container_of(hw, struct ice_pf, hw);
+
+		/* Enable/disable CGU 1PPS output for E825C. The CGU is behind
+		 * the sideband queue, which is not usable during or after a
+		 * failed reset. Still disable the output in the timer and GPIO
+		 * registers then, and report the error.
+		 */
+		scoped_guard(mutex, &pf->adapter->cgu_r9_lock)
+			err = ice_tspll_cfg_pps_out_e825c(hw, !!period);
+		if (err && period)
+			return err;
+	}
+
+	/* 1. Write perout with half of required period value. */
 	wr32(hw, GLTSYN_CLKO(chan, tmr_idx), lower_32_bits(period));
 
 	/* 2. Write TARGET time */
@@ -4156,11 +4161,13 @@ static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
  *
  * Context: Acquires pf->ptp.state_lock, so that the PTP state does not
  * change while ice_ptp_release() tears PTP down. On an E825 clock owner, for
- * resets other than a PF reset, also acquires the state lock of each
- * secondary PF under it, see ice_ptp_prepare_rebuild_sec(). Takes no lock
- * shared with the other PFs, as a PF which still has to prepare must not
- * wait for the rebuild of another PF: the clock owner may have turned the
- * source timer back on by then.
+ * resets other than a PF reset, also tries to acquire the state lock of each
+ * secondary PF under it, see ice_ptp_prepare_rebuild_sec(). Waits for no
+ * lock which another PF holds across its rebuild, as a PF which still has to
+ * prepare must not wait for the rebuild of another PF: the clock owner may
+ * have turned the source timer back on by then. On E825, disabling the
+ * periodic outputs takes the adapter-wide adapter->cgu_r9_lock, which is
+ * only held across CGU accesses.
  */
 void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 {
@@ -4187,7 +4194,9 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	if (err)
 		return err;
 
+	mutex_lock(&pf->adapter->cgu_r9_lock);
 	err = ice_tspll_init(hw);
+	mutex_unlock(&pf->adapter->cgu_r9_lock);
 	if (err)
 		return err;
 	/* Rebuild reinitialized TSPLL, so reset monitor retry state. */
@@ -4501,7 +4510,9 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 		return err;
 	}
 
+	mutex_lock(&pf->adapter->cgu_r9_lock);
 	err = ice_tspll_init(hw);
+	mutex_unlock(&pf->adapter->cgu_r9_lock);
 	if (err) {
 		dev_err(ice_pf_to_dev(pf), "Failed to initialize CGU, status %d\n",
 			err);

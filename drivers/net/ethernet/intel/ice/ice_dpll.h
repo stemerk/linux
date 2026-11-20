@@ -160,7 +160,21 @@ struct ice_dpll {
  *         -> pf->dplls.lock
  *           -> ctrl_pf->dplls.lock
  *           -> adapter->cgu_synce_lock
+ *             -> adapter->cgu_r9_lock
  *
+ *   PTP hardware access path:
+ *
+ *     adapter->ptp_lock
+ *       -> adapter->cgu_r9_lock
+ *
+ *   PTP state path (reset preparation, init and rebuild):
+ *
+ *     pf->ptp.state_lock
+ *       -> adapter->cgu_r9_lock
+ *
+ *   - ice_ptp_port_phy_restart() takes pf->ptp.port.ps_lock and reaches
+ *     adapter->ptp_lock via ice_start_phy_timer_eth56g() or
+ *     ice_start_phy_timer_e82x().
  *   - @lock serializes all DPLL state mutations on this PF. When the
  *     controlling PF's lock must also be taken (e.g. updating the shared
  *     tx_refclks usage map), acquire pf->dplls.lock first, then
@@ -171,6 +185,11 @@ struct ice_dpll {
  *     dpll_*_change_ntf() calls. ice_dpll_deinit() takes the write side
  *     standalone (not nested under any other lock) to drain in-flight
  *     readers before pins and the TXC DPLL device are freed.
+ *   - adapter->cgu_r9_lock serializes read-modify-writes of the CGU register
+ *     R9, shared by the TSPLL configuration and the E825C 1PPS output. It is
+ *     innermost and held only across CGU accesses, so the periodic output
+ *     updates can take it with adapter->ptp_lock or pf->ptp.state_lock
+ *     held.
  *   - adapter->cgu_synce_lock serializes changes of the CGU registers R10 and
  *     R11. All E825C PFs reach one CGU, so @lock, which is per PF, does not
  *     cover them.
