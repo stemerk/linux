@@ -4176,6 +4176,41 @@ void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 }
 
 /**
+ * ice_ptp_init_tspll - Initialize the TSPLL and turn the CGU 1PPS output off
+ * @pf: Board private structure
+ *
+ * On E825, the TSPLL configuration preserves the 1PPS output enable of the
+ * CGU. A failed disable during a reset or on release can leave it set, with
+ * no periodic output request to account for it. Turn it off, the periodic
+ * outputs which are still configured are enabled again afterwards. Do so
+ * also when the TSPLL is configured but fails to lock, as the CGU was
+ * reachable then, and the caller fails. A failure to turn the output off
+ * is only reported, and does not fail the TSPLL initialization.
+ *
+ * Return: 0 on success, negative error code from ice_tspll_init()
+ * otherwise.
+ */
+static int ice_ptp_init_tspll(struct ice_pf *pf)
+{
+	struct ice_hw *hw = &pf->hw;
+	int err, pps_err;
+
+	guard(mutex)(&pf->adapter->cgu_r9_lock);
+
+	err = ice_tspll_init(hw);
+	if ((err && err != -EAGAIN) || hw->mac_type != ICE_MAC_GENERIC_3K_E825)
+		return err;
+
+	pps_err = ice_tspll_cfg_pps_out_e825c(hw, false);
+	if (pps_err)
+		dev_warn(ice_pf_to_dev(pf),
+			 "Failed to disable the CGU 1PPS output, err %d\n",
+			 pps_err);
+
+	return err;
+}
+
+/**
  * ice_ptp_rebuild_owner - Initialize PTP clock owner after reset
  * @pf: Board private structure
  *
@@ -4194,9 +4229,7 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	if (err)
 		return err;
 
-	mutex_lock(&pf->adapter->cgu_r9_lock);
-	err = ice_tspll_init(hw);
-	mutex_unlock(&pf->adapter->cgu_r9_lock);
+	err = ice_ptp_init_tspll(pf);
 	if (err)
 		return err;
 	/* Rebuild reinitialized TSPLL, so reset monitor retry state. */
@@ -4510,9 +4543,7 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 		return err;
 	}
 
-	mutex_lock(&pf->adapter->cgu_r9_lock);
-	err = ice_tspll_init(hw);
-	mutex_unlock(&pf->adapter->cgu_r9_lock);
+	err = ice_ptp_init_tspll(pf);
 	if (err) {
 		dev_err(ice_pf_to_dev(pf), "Failed to initialize CGU, status %d\n",
 			err);
@@ -4663,6 +4694,43 @@ static void ice_ptp_init_tx_interrupt_mode(struct ice_pf *pf)
 }
 
 /**
+ * ice_ptp_unregister_clock - Unregister the PTP clock and disable its outputs
+ * @pf: Board private structure
+ *
+ * Disable the periodic outputs only once the clock is unregistered. Until
+ * then, a PEROUT request or a time adjustment through the PHC can re-enable
+ * them, also while PTP is RESETTING or in ERROR.
+ *
+ * The PTP core disables the EXTTS channels on unregister, but leaves the pin
+ * assignments alone. struct ice_pf survives a devlink reload, so forget the
+ * periodic output requests, which the next clock would otherwise re-enable on
+ * its first time adjustment, and all pin assignments, which it would
+ * otherwise report.
+ *
+ * Return: true if a clock was registered.
+ */
+static bool ice_ptp_unregister_clock(struct ice_pf *pf)
+{
+	struct ice_ptp *ptp = &pf->ptp;
+
+	if (!ptp->clock)
+		return false;
+
+	ptp_clock_unregister(ptp->clock);
+	WRITE_ONCE(ptp->clock, NULL);
+
+	ice_ptp_disable_all_perout(pf, true);
+
+	memset(ptp->perout_rqs, 0, sizeof(ptp->perout_rqs));
+	for (unsigned int i = 0; i < ptp->info.n_pins; i++) {
+		ptp->pin_desc[i].func = PTP_PF_NONE;
+		ptp->pin_desc[i].chan = 0;
+	}
+
+	return true;
+}
+
+/**
  * ice_ptp_init - Initialize PTP hardware clock support
  * @pf: Board private structure
  *
@@ -4806,10 +4874,7 @@ err_init_port:
 err_after_unlock:
 	ice_ptp_cleanup_adapter(pf);
 	/* If we registered a PTP clock, release it */
-	if (pf->ptp.clock) {
-		ptp_clock_unregister(ptp->clock);
-		WRITE_ONCE(pf->ptp.clock, NULL);
-	}
+	ice_ptp_unregister_clock(pf);
 	ice_ptp_deinit_work(ptp);
 	goto err_print;
 
@@ -4907,15 +4972,8 @@ void ice_ptp_release(struct ice_pf *pf)
 	 * adapter->ctrl_pf any more.
 	 */
 	ice_ptp_cleanup_adapter(pf);
-	if (ptp->clock) {
-		if (was_ready)
-			ice_ptp_disable_all_perout(pf, true);
-
-		ptp_clock_unregister(ptp->clock);
-		WRITE_ONCE(ptp->clock, NULL);
-
+	if (ice_ptp_unregister_clock(pf))
 		dev_info(ice_pf_to_dev(pf), "Removed PTP clock\n");
-	}
 
 	ice_ptp_deinit_work(ptp);
 }
