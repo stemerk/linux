@@ -115,6 +115,9 @@ enum ice_tx_tstamp_work {
  * @last_ll_ts_idx_read: index of the last LL TS read by the FW
  * @ll_ts_inhibit: number of flushes in progress, by the clock owner, during
  *                 which no low latency Tx timestamp request may be issued
+ * @ll_ts_req_start: jiffies when the last low latency request was issued
+ * @ll_ts_misses: low latency requests in a row which found no new timestamp
+ * @ll_ts_rearm: a Tx timestamp interrupt or a restart asked for a request
  */
 struct ice_ptp_tx {
 	spinlock_t lock; /* lock protecting in_use bitmap */
@@ -129,6 +132,9 @@ struct ice_ptp_tx {
 	u8 has_ready_bitmap : 1;
 	s8 last_ll_ts_idx_read;
 	u8 ll_ts_inhibit;
+	unsigned long ll_ts_req_start;
+	u8 ll_ts_misses;
+	bool ll_ts_rearm;
 };
 
 /* Quad and port information for initializing timestamp blocks */
@@ -326,8 +332,8 @@ void ice_ptp_restore_timestamp_mode(struct ice_pf *pf);
 
 void ice_ptp_extts_event(struct ice_pf *pf);
 s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb);
-void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx);
-void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx);
+void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx);
+bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx);
 void ice_ptp_process_ts(struct ice_pf *pf);
 irqreturn_t ice_ptp_ts_irq(struct ice_pf *pf);
 bool ice_ptp_tx_tstamps_pending(struct ice_pf *pf);
@@ -366,10 +372,13 @@ ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 	return -1;
 }
 
-static inline void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
+static inline void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 { }
 
-static inline void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx) { }
+static inline bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
+{
+	return false;
+}
 
 static inline void ice_ptp_process_ts(struct ice_pf *pf) { }
 

@@ -409,17 +409,29 @@ ice_ptp_is_tx_tracker_up(struct ice_ptp_tx *tx)
 }
 
 /**
- * ice_ptp_req_tx_single_tstamp - Request Tx timestamp for a port from FW
+ * ice_ptp_req_next_tx_single_tstamp - Request the next Tx timestamp from FW
  * @tx: the PTP Tx timestamp tracker
- * @idx: index of the timestamp to request
+ *
+ * Request the timestamp of the next outstanding slot after the last one
+ * requested through the low latency interface, with a completion interrupt.
+ * Only one such request is outstanding at a time, as its completion is
+ * matched to the slot through tx->last_ll_ts_idx_read, so do nothing while
+ * one is in progress. Drop the requests which have waited for more than 2
+ * seconds, and move on to the next slot, so that the chain of requests does
+ * not stop at an expired one.
+ *
+ * Context: must hold tx->lock.
  */
-void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
+void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 {
 	struct ice_e810_params *params;
 	struct ice_ptp_port *ptp_port;
 	unsigned long flags;
 	struct sk_buff *skb;
 	struct ice_pf *pf;
+	u8 idx;
+
+	lockdep_assert_held(&tx->lock);
 
 	if (!tx->init || tx->ll_ts_inhibit)
 		return;
@@ -428,8 +440,20 @@ void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
 	pf = ptp_port_to_pf(ptp_port);
 	params = &pf->hw.ptp.phy.e810;
 
-	/* Drop packets which have waited for more than 2 seconds */
-	if (time_is_before_jiffies(tx->tstamps[idx].start + 2 * HZ)) {
+	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
+
+	if (params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS)
+		goto out_unlock;
+
+	for (;;) {
+		idx = find_next_bit_wrap(tx->in_use, tx->len,
+					 tx->last_ll_ts_idx_read + 1);
+		if (idx == tx->len)
+			goto out_unlock;
+
+		if (!time_is_before_jiffies(tx->tstamps[idx].start + 2 * HZ))
+			break;
+
 		/* Count the number of Tx timestamps that timed out */
 		pf->ptp.tx_hwtstamp_timeouts++;
 
@@ -438,19 +462,16 @@ void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
 		clear_bit(idx, tx->in_use);
 
 		dev_kfree_skb_any(skb);
-		return;
 	}
-
-	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
 
 	/* An abandoned request may still be executing, see
 	 * ice_ptp_abort_ll_ts_req(). Do not overwrite it, the next Tx timestamp
-	 * interrupt retries.
+	 * interrupt or the periodic work retries. Do not issue a request during
+	 * a device reset either, which would lose it.
 	 */
-	if (rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC) {
-		spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
-		return;
-	}
+	if (READ_ONCE(pf->hw.reset_ongoing) ||
+	    (rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC))
+		goto out_unlock;
 
 	ice_trace(tx_tstamp_fw_req, tx->tstamps[idx].skb, idx);
 
@@ -461,7 +482,15 @@ void ice_ptp_req_tx_single_tstamp(struct ice_ptp_tx *tx, u8 idx)
 	     REG_LL_PROXY_H_TS_INTR_ENA | FIELD_PREP(REG_LL_PROXY_H_TS_IDX, idx) |
 	     REG_LL_PROXY_H_EXEC);
 	tx->last_ll_ts_idx_read = idx;
+	tx->ll_ts_req_start = jiffies;
 
+	/* A restart is served by this request */
+	if (tx->ll_ts_rearm) {
+		tx->ll_ts_rearm = false;
+		tx->ll_ts_misses = 0;
+	}
+
+out_unlock:
 	spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
 }
 
@@ -532,11 +561,114 @@ static void ice_ptp_abort_ll_ts_req(struct ice_pf *pf)
 	spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
 }
 
+/* The firmware completes a low latency request within
+ * REG_LL_PROXY_H_TIMEOUT_US. One still executing after much longer is not
+ * expected to finish.
+ */
+#define ICE_PTP_LL_TS_REQ_TIMEOUT	msecs_to_jiffies(100)
+
+/* How long the completion interrupt waits for EXEC to clear, in hard IRQ */
+#define ICE_PTP_LL_TS_IRQ_POLL_US	20
+
+/**
+ * ice_ptp_kick_ll_tx_tstamp - Restart low latency Tx timestamp requests
+ * @pf: Board private structure
+ *
+ * Each low latency Tx timestamp request is issued from the completion of the
+ * previous one, or from a Tx timestamp interrupt, so the chain of requests
+ * stops when a completion interrupt is lost, and is not restarted after a
+ * reset until another Tx timestamp interrupt arrives. Called from the
+ * periodic work to complete a request whose completion interrupt was lost or
+ * came before EXEC cleared, or to abandon it if the firmware never finished
+ * it, which also clears
+ * ATQBAL_FLAGS_INTR_IN_PROGRESS for the other users of the low latency
+ * interface, and to request the next outstanding timestamp. No new request
+ * is issued right after abandoning one, so that the woken waiters can use the
+ * interface before the flag is set again. The firmware may still finish the
+ * abandoned request, though, and the completion interrupt then issues the
+ * next one, which may come before the waiters.
+ */
+static void ice_ptp_kick_ll_tx_tstamp(struct ice_pf *pf)
+{
+	struct ice_e810_params *params = &pf->hw.ptp.phy.e810;
+	struct ice_ptp_tx *tx = &pf->ptp.port.tx;
+	unsigned long flags;
+	bool in_progress, executing;
+
+	if (pf->hw.mac_type != ICE_MAC_E810 ||
+	    !pf->hw.dev_caps.ts_dev_info.ts_ll_int_read ||
+	    READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
+		return;
+
+	/* PTP stays READY after the reset interrupt until the service task
+	 * prepares for the reset. The proxy registers do not hold a timestamp
+	 * after a reset, and a new request would be lost. Check
+	 * hw->reset_ongoing, which the reset interrupt sets, rather than the
+	 * reset state bits, which are still set when the rebuild queues this
+	 * work to restart the requests. This check is only best effort, as
+	 * the reset interrupt may come right after it, so the completion and
+	 * the request check it again under the atqbal_wq lock.
+	 */
+	if (READ_ONCE(pf->hw.reset_ongoing))
+		return;
+
+	/* ice_ll_ts_intr() also holds tx->lock, so the completion of the
+	 * request cannot be handled concurrently.
+	 */
+	guard(spinlock_irqsave)(&tx->lock);
+	if (!tx->init)
+		return;
+
+	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
+	in_progress = params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS;
+	executing = in_progress &&
+		    (rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC);
+	if (executing && time_is_before_jiffies(tx->ll_ts_req_start +
+						ICE_PTP_LL_TS_REQ_TIMEOUT)) {
+		/* The firmware never finished the request. Abandon it, and
+		 * leave the interface to the woken waiters until the next
+		 * tick or Tx timestamp interrupt restarts the requests.
+		 */
+		ice_ptp_end_ll_ts_req_locked(&pf->hw, true);
+		spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+
+	if (in_progress && !executing) {
+		/* The firmware finished, but the completion interrupt was
+		 * lost, or found EXEC still set. If it is only late, it finds
+		 * no request in progress, or the next one, matched through
+		 * tx->last_ll_ts_idx_read.
+		 */
+		ice_debug(&pf->hw, ICE_DBG_PTP, "Low latency Tx timestamp completion not handled by its interrupt\n");
+		ice_ptp_complete_tx_single_tstamp(tx);
+	}
+
+	tx->ll_ts_rearm = true;
+	ice_ptp_req_next_tx_single_tstamp(tx);
+}
+
 /**
  * ice_ptp_complete_tx_single_tstamp - Complete Tx timestamp for a port
  * @tx: the PTP Tx timestamp tracker
+ *
+ * Return: true if the next low latency request may be issued right away,
+ * false if the request is still in flight, or if the slot it read holds no
+ * new timestamp yet and every pending slot was found so since the last
+ * timestamp or restart of the requests. Requesting such slots again right
+ * away could keep the low latency interface busy until they expire, so leave
+ * them to the next Tx timestamp interrupt or the periodic work. Other pending
+ * slots are requested right away, as their Tx timestamp interrupt may have
+ * been ignored while this request was in flight. A Tx timestamp interrupt or
+ * restart which came while the request was in flight is served by one more
+ * request, as it may be for the slot that was just read. Also false if PTP is
+ * not READY or a device reset is signalled: the request is then ended, but
+ * its timestamp is not consumed, and no miss is counted.
+ *
+ * Context: must hold tx->lock.
  */
-void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
+bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 {
 	struct skb_shared_hwtstamps shhwtstamps = {};
 	u8 idx = tx->last_ll_ts_idx_read;
@@ -551,7 +683,7 @@ void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 	u32 reg_ll_high;
 
 	if (!tx->init || tx->last_ll_ts_idx_read < 0)
-		return;
+		return true;
 
 	ptp_port = container_of(tx, struct ice_ptp_port, tx);
 	pf = ptp_port_to_pf(ptp_port);
@@ -560,43 +692,66 @@ void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 
 	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
 
-	/* The request may have been abandoned by a reset. The proxy registers
-	 * then do not hold a timestamp for tx->last_ll_ts_idx_read.
+	/* The request may have been abandoned, after a reset or a lost
+	 * completion, or completed by ice_ptp_kick_ll_tx_tstamp() already. The
+	 * proxy registers then do not hold a timestamp for
+	 * tx->last_ll_ts_idx_read.
 	 */
 	if (!(params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS)) {
 		spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
 		dev_dbg(dev, "%s: low latency interrupt request not in progress\n",
 			__func__);
-		return;
+		return true;
+	}
+
+	/* When the EXEC bit is cleared, the TS is ready in the register. The
+	 * completion interrupt may become visible slightly before the EXEC
+	 * clear, so give the firmware a moment. If EXEC stays set, the request
+	 * is still in flight, for instance when the interrupt for a request
+	 * which ice_ptp_kick_ll_tx_tstamp() already completed arrives late.
+	 * Leave it in progress then. Its own completion interrupt may follow,
+	 * but if this was that interrupt, and EXEC only cleared after the
+	 * wait, no other one comes. Queue the periodic work right away, which
+	 * completes the request once EXEC is clear, so that the requests and
+	 * the other users of the interface do not wait for its next run.
+	 * Completing a request whose EXEC bit clears during the wait is
+	 * correct either way, as the completion is matched through
+	 * tx->last_ll_ts_idx_read.
+	 */
+	if (read_poll_timeout_atomic(rd32, reg_ll_high,
+				     !(reg_ll_high & REG_LL_PROXY_H_EXEC), 1,
+				     ICE_PTP_LL_TS_IRQ_POLL_US, false, &pf->hw,
+				     REG_LL_PROXY_H)) {
+		spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+		dev_dbg(dev, "%s: low latency Tx timestamp request still in progress\n",
+			__func__);
+		/* The kworker outlives the tracker, which is initialized */
+		kthread_mod_delayed_work(pf->ptp.kworker, &pf->ptp.work, 0);
+		return false;
 	}
 
 	ice_trace(tx_tstamp_fw_done, tx->tstamps[idx].skb, idx);
 
-	/* Read the low 32 bit value */
+	/* Read the low 32 bit value only once EXEC is seen clear, so that both
+	 * halves belong to the same request.
+	 */
 	raw_tstamp = rd32(&pf->hw, REG_LL_PROXY_L);
-	/* Read the status together with high TS part */
-	reg_ll_high = rd32(&pf->hw, REG_LL_PROXY_H);
 
 	/* Wake up threads waiting on low latency interface */
-	params->atqbal_flags &= ~ATQBAL_FLAGS_INTR_IN_PROGRESS;
-
-	wake_up_locked(&params->atqbal_wq);
+	ice_ptp_end_ll_ts_req_locked(&pf->hw, false);
 
 	spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
-
-	/* When the bit is cleared, the TS is ready in the register */
-	if (reg_ll_high & REG_LL_PROXY_H_EXEC) {
-		dev_err(ice_pf_to_dev(pf), "Failed to get the Tx tstamp - FW not ready");
-		return;
-	}
 
 	/* A reset drops the request in flight, and the proxy registers then do
 	 * not hold a timestamp, but ice_ll_ts_intr() may run again before
 	 * ice_ptp_rebuild() abandons the request. Only consume a timestamp
-	 * while PTP is READY.
+	 * while PTP is READY, and no device reset is signalled: PTP stays
+	 * READY after the reset interrupt until the service task prepares for
+	 * the reset.
 	 */
-	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
-		return;
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY ||
+	    READ_ONCE(pf->hw.reset_ongoing))
+		return false;
 
 	/* High 8 bit value of the TS is on the bits 16:23 */
 	raw_tstamp |= ((u64)FIELD_GET(REG_LL_PROXY_H_TS_HIGH, reg_ll_high)) << 32;
@@ -604,8 +759,21 @@ void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 	/* Devices using this interface always verify the timestamp differs
 	 * relative to the last cached timestamp value.
 	 */
-	if (raw_tstamp == tx->tstamps[idx].cached_tstamp)
-		return;
+	if (raw_tstamp == tx->tstamps[idx].cached_tstamp) {
+		/* A Tx timestamp interrupt seen while this request was in
+		 * flight may be for this very slot, captured after the
+		 * firmware read it. Request it again then.
+		 */
+		if (tx->ll_ts_rearm) {
+			tx->ll_ts_rearm = false;
+			tx->ll_ts_misses = 0;
+			return true;
+		}
+
+		return ++tx->ll_ts_misses < bitmap_weight(tx->in_use, tx->len);
+	}
+
+	tx->ll_ts_misses = 0;
 
 	tx->tstamps[idx].cached_tstamp = raw_tstamp;
 	clear_bit(idx, tx->in_use);
@@ -615,11 +783,11 @@ void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 		drop_ts = true;
 
 	if (!skb)
-		return;
+		return true;
 
 	if (drop_ts) {
 		dev_kfree_skb_any(skb);
-		return;
+		return true;
 	}
 
 	/* Extend the timestamp using cached PHC time */
@@ -634,6 +802,8 @@ void ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 
 	skb_tstamp_tx(skb, &shhwtstamps);
 	dev_kfree_skb_any(skb);
+
+	return true;
 }
 
 /**
@@ -873,6 +1043,8 @@ ice_ptp_alloc_tx_tracker(struct ice_ptp_tx *tx)
 	tx->stale = stale;
 	tx->init = 1;
 	tx->last_ll_ts_idx_read = -1;
+	tx->ll_ts_misses = 0;
+	tx->ll_ts_rearm = false;
 
 	spin_lock_init(&tx->lock);
 
@@ -3047,19 +3219,16 @@ irqreturn_t ice_ptp_ts_irq(struct ice_pf *pf)
 		 */
 		if (hw->dev_caps.ts_dev_info.ts_ll_int_read) {
 			struct ice_ptp_tx *tx = &pf->ptp.port.tx;
-			u8 idx, last;
 
 			if (!ice_pf_state_is_nominal(pf))
 				return IRQ_HANDLED;
 
+			/* If a request is in flight, this is noted and served
+			 * when it completes.
+			 */
 			spin_lock(&tx->lock);
-			if (tx->init) {
-				last = tx->last_ll_ts_idx_read + 1;
-				idx = find_next_bit_wrap(tx->in_use, tx->len,
-							 last);
-				if (idx != tx->len)
-					ice_ptp_req_tx_single_tstamp(tx, idx);
-			}
+			tx->ll_ts_rearm = true;
+			ice_ptp_req_next_tx_single_tstamp(tx);
 			spin_unlock(&tx->lock);
 
 			return IRQ_HANDLED;
@@ -3107,12 +3276,27 @@ irqreturn_t ice_ptp_ts_irq(struct ice_pf *pf)
  * To avoid getting permanently stuck, periodically check if the PHY has
  * outstanding timestamp data. If so, trigger an interrupt from software to
  * process this data.
+ *
+ * On E810 with the low latency Tx timestamp interrupt, complete or abandon
+ * a request whose completion interrupt was lost, and issue the next request
+ * directly instead, see ice_ptp_kick_ll_tx_tstamp().
  */
 static void ice_ptp_maybe_trigger_tx_interrupt(struct ice_pf *pf)
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
 	int ret;
+
+	/* Avoid re-triggering OICR on E810 with low latency interrupt path,
+	 * restart the low latency requests instead. The capability bit is
+	 * parsed from the firmware whatever the MAC type, while the low
+	 * latency interface is only used on E810.
+	 */
+	if (hw->mac_type == ICE_MAC_E810 &&
+	    hw->dev_caps.ts_dev_info.ts_ll_int_read) {
+		ice_ptp_kick_ll_tx_tstamp(pf);
+		return;
+	}
 
 	if (!pf->ptp.port.tx.has_ready_bitmap)
 		return;
