@@ -65,6 +65,9 @@
  * @skb: pointer to the SKB for this timestamp request
  * @start: jiffies when the timestamp was first requested
  * @cached_tstamp: last read timestamp
+ * @retained: the SKB was dropped by ice_ptp_drop_tx_tracker_skbs(), and the
+ *            slot is kept in use until its PHY slot is drained
+ * @drain_tries: number of attempts to drain a retained slot
  *
  * This structure tracks a single timestamp request. The SKB pointer is
  * provided when initiating a request. The start time is used to ensure that
@@ -84,6 +87,8 @@ struct ice_tx_tstamp {
 	struct sk_buff *skb;
 	unsigned long start;
 	u64 cached_tstamp;
+	bool retained;
+	u8 drain_tries;
 };
 
 /**
@@ -242,6 +247,8 @@ struct ice_ptp_pin_desc {
 /**
  * struct ice_ptp - data used for integrating with CONFIG_PTP_1588_CLOCK
  * @state: current state of PTP state machine
+ * @global_prep_pending: PTP is RESETTING, but was only prepared for a PF
+ *                       reset, see ice_ptp_prepare_for_reset()
  * @tx_interrupt_mode: the TX interrupt mode for the PTP clock
  * @port: data for the PHY port initialization procedure
  * @work: delayed work function for periodic tasks
@@ -278,6 +285,7 @@ struct ice_ptp_pin_desc {
  */
 struct ice_ptp {
 	enum ice_ptp_state state;
+	bool global_prep_pending;
 	enum ice_ptp_tx_interrupt tx_interrupt_mode;
 	struct ice_ptp_port port;
 	struct kthread_delayed_work work;
@@ -348,6 +356,7 @@ u64 ice_ptp_get_rx_hwts(const union ice_32b_rx_flex_desc *rx_desc,
 void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type);
 void ice_ptp_prepare_for_reset(struct ice_pf *pf,
 			       enum ice_reset_req reset_type);
+void ice_ptp_reset_failed(struct ice_pf *pf);
 void ice_ptp_init(struct ice_pf *pf);
 void ice_ptp_release(struct ice_pf *pf);
 void ice_ptp_link_change(struct ice_pf *pf, bool linkup);
@@ -418,6 +427,7 @@ static inline void ice_ptp_prepare_for_reset(struct ice_pf *pf,
 					     enum ice_reset_req reset_type)
 {
 }
+static inline void ice_ptp_reset_failed(struct ice_pf *pf) { }
 static inline void ice_ptp_init(struct ice_pf *pf) { }
 static inline void ice_ptp_release(struct ice_pf *pf) { }
 static inline void ice_ptp_link_change(struct ice_pf *pf, bool linkup)

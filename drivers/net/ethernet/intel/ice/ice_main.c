@@ -616,6 +616,20 @@ skip:
 }
 
 /**
+ * ice_set_reset_failed - Record that a device reset or rebuild failed
+ * @pf: board private structure
+ *
+ * Use this wherever ICE_RESET_FAILED is set, so that PTP releases the Tx
+ * timestamps which it can no longer complete.
+ */
+static void ice_set_reset_failed(struct ice_pf *pf)
+{
+	set_bit(ICE_RESET_FAILED, pf->state);
+	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
+		ice_ptp_reset_failed(pf);
+}
+
+/**
  * ice_do_reset - Initiate one of many types of resets
  * @pf: board private structure
  * @reset_type: reset type requested before this function was called.
@@ -637,7 +651,7 @@ static void ice_do_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 	/* trigger the reset */
 	if (ice_reset(hw, reset_type)) {
 		dev_err(dev, "reset %d failed\n", reset_type);
-		set_bit(ICE_RESET_FAILED, pf->state);
+		ice_set_reset_failed(pf);
 		clear_bit(ICE_RESET_OICR_RECV, pf->state);
 		clear_bit(ICE_PREPARED_FOR_RESET, pf->state);
 		clear_bit(ICE_PFR_REQ, pf->state);
@@ -694,7 +708,7 @@ static void ice_reset_subtask(struct ice_pf *pf)
 
 		/* make sure we are ready to rebuild */
 		if (ice_check_reset(&pf->hw)) {
-			set_bit(ICE_RESET_FAILED, pf->state);
+			ice_set_reset_failed(pf);
 		} else {
 			/* done with reset. start rebuild */
 			pf->hw.reset_ongoing = false;
@@ -7804,7 +7818,7 @@ err_sched_init_port:
 	ice_sched_cleanup_all(hw);
 err_init_ctrlq:
 	ice_shutdown_all_ctrlq(hw, false);
-	set_bit(ICE_RESET_FAILED, pf->state);
+	ice_set_reset_failed(pf);
 clear_recovery:
 	/* set this bit in PF state to control service task scheduling */
 	set_bit(ICE_NEEDS_RESTART, pf->state);

@@ -408,6 +408,87 @@ ice_ptp_is_tx_tracker_up(struct ice_ptp_tx *tx)
 	return tx->init && !tx->disabled;
 }
 
+#define ICE_PTP_TX_DRAIN_TRIES	3
+
+/**
+ * ice_ptp_tx_slot_retained - Check if a Tx timestamp slot must be drained
+ * @tx: the PTP Tx timestamp tracker
+ * @idx: index of the slot
+ *
+ * Return: true if ice_ptp_drop_tx_tracker_skbs() kept the slot in use and
+ * draining it may still be attempted. Its PHY slot may hold an unread
+ * timestamp, which must be read and discarded before the index is reused.
+ *
+ * Context: must hold tx->lock, or PTP must be READY.
+ */
+static bool ice_ptp_tx_slot_retained(struct ice_ptp_tx *tx, u8 idx)
+{
+	return tx->tstamps[idx].retained &&
+	       tx->tstamps[idx].drain_tries < ICE_PTP_TX_DRAIN_TRIES;
+}
+
+/**
+ * ice_ptp_tx_slot_quarantined - Check if a Tx timestamp slot is quarantined
+ * @tx: the PTP Tx timestamp tracker
+ * @idx: index of the slot
+ *
+ * On E810 with the low latency Tx timestamp interrupt, each drain attempt
+ * keeps the low latency interface busy until the request completes or is
+ * abandoned. Elsewhere, a failed read is retried on every pass, and the Tx
+ * timestamp interrupt is fired again as long as the slot is pending.
+ *
+ * Return: true if draining a retained slot was attempted
+ * ICE_PTP_TX_DRAIN_TRIES times without success. Its PHY slot may still hold the timestamp of a
+ * dropped packet, so the index stays in use, but it is no longer requested.
+ * The attempts start over after the next successful rebuild, see
+ * ice_ptp_rebuild(), and a full flush of the tracker releases the index.
+ *
+ * Context: must hold tx->lock.
+ */
+static bool ice_ptp_tx_slot_quarantined(struct ice_ptp_tx *tx, u8 idx)
+{
+	return tx->tstamps[idx].retained &&
+	       tx->tstamps[idx].drain_tries >= ICE_PTP_TX_DRAIN_TRIES;
+}
+
+/**
+ * ice_ptp_restart_tx_drain - Retry draining the quarantined Tx timestamp slots
+ * @tx: the PTP Tx timestamp tracker
+ *
+ * Called after a successful rebuild, which may have made the low latency
+ * interface usable again.
+ */
+static void ice_ptp_restart_tx_drain(struct ice_ptp_tx *tx)
+{
+	u8 idx;
+
+	guard(spinlock_irqsave)(&tx->lock);
+	if (!tx->in_use)
+		return;
+
+	for_each_set_bit(idx, tx->in_use, tx->len)
+		tx->tstamps[idx].drain_tries = 0;
+}
+
+/**
+ * ice_ptp_ll_ts_pending - Count the slots which may be requested
+ * @tx: the PTP Tx timestamp tracker
+ *
+ * Context: must hold tx->lock.
+ * Return: the number of slots in use which are not quarantined.
+ */
+static unsigned int ice_ptp_ll_ts_pending(struct ice_ptp_tx *tx)
+{
+	unsigned int pending = 0;
+	u8 idx;
+
+	for_each_set_bit(idx, tx->in_use, tx->len)
+		if (!ice_ptp_tx_slot_quarantined(tx, idx))
+			pending++;
+
+	return pending;
+}
+
 /**
  * ice_ptp_req_next_tx_single_tstamp - Request the next Tx timestamp from FW
  * @tx: the PTP Tx timestamp tracker
@@ -418,7 +499,8 @@ ice_ptp_is_tx_tracker_up(struct ice_ptp_tx *tx)
  * matched to the slot through tx->last_ll_ts_idx_read, so do nothing while
  * one is in progress. Drop the requests which have waited for more than 2
  * seconds, and move on to the next slot, so that the chain of requests does
- * not stop at an expired one. Do nothing unless PTP is READY, as the
+ * not stop at an expired one, unless its slot must be drained, see
+ * ice_ptp_tx_slot_retained(). Do nothing unless PTP is READY, as the
  * trackers may be flushed otherwise, and the flush must not find a request
  * in flight which the hardware may never complete.
  *
@@ -431,6 +513,8 @@ void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 	unsigned long flags;
 	struct sk_buff *skb;
 	struct ice_pf *pf;
+	unsigned int bit;
+	int req;
 	u8 idx;
 
 	lockdep_assert_held(&tx->lock);
@@ -450,24 +534,52 @@ void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 	if (params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS)
 		goto out_unlock;
 
-	for (;;) {
-		idx = find_next_bit_wrap(tx->in_use, tx->len,
-					 tx->last_ll_ts_idx_read + 1);
-		if (idx == tx->len)
-			goto out_unlock;
+	/* Request the first slot after the last one requested which is still
+	 * waiting, or must be drained. Go on past it to drop every expired
+	 * request, so that a slot which cannot be requested for now, for
+	 * instance while an abandoned request keeps the interface busy, does
+	 * not keep them from being dropped.
+	 */
+	req = -1;
+	for_each_set_bit_wrap(bit, tx->in_use, tx->len,
+			      tx->last_ll_ts_idx_read + 1) {
+		if (ice_ptp_tx_slot_quarantined(tx, bit)) {
+			/* Warn once, when the slot is first skipped */
+			if (tx->tstamps[bit].drain_tries ==
+			    ICE_PTP_TX_DRAIN_TRIES) {
+				tx->tstamps[bit].drain_tries++;
+				dev_warn(ice_pf_to_dev(pf),
+					 "Could not drain Tx timestamp index %u, keeping it reserved\n",
+					 bit);
+			}
+			continue;
+		}
 
-		if (!time_is_before_jiffies(tx->tstamps[idx].start + 2 * HZ))
-			break;
+		/* A slot kept reserved by ice_ptp_drop_tx_tracker_skbs() may
+		 * still hold an unread timestamp. Read it before the index is
+		 * reused, however long it has waited.
+		 */
+		if (!time_is_before_jiffies(tx->tstamps[bit].start + 2 * HZ) ||
+		    ice_ptp_tx_slot_retained(tx, bit)) {
+			if (req < 0)
+				req = bit;
+			continue;
+		}
 
 		/* Count the number of Tx timestamps that timed out */
 		pf->ptp.tx_hwtstamp_timeouts++;
 
-		skb = tx->tstamps[idx].skb;
-		tx->tstamps[idx].skb = NULL;
-		clear_bit(idx, tx->in_use);
+		skb = tx->tstamps[bit].skb;
+		tx->tstamps[bit].skb = NULL;
+		clear_bit(bit, tx->in_use);
 
 		dev_kfree_skb_any(skb);
 	}
+
+	/* Only quarantined slots left, or none */
+	if (req < 0)
+		goto out_unlock;
+	idx = req;
 
 	/* An abandoned request may still be executing, see
 	 * ice_ptp_abort_ll_ts_req(). Do not overwrite it, the next Tx timestamp
@@ -488,6 +600,8 @@ void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 	     REG_LL_PROXY_H_EXEC);
 	tx->last_ll_ts_idx_read = idx;
 	tx->ll_ts_req_start = jiffies;
+	if (tx->tstamps[idx].retained)
+		tx->tstamps[idx].drain_tries++;
 
 	/* A restart is served by this request */
 	if (tx->ll_ts_rearm) {
@@ -782,9 +896,12 @@ bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 	raw_tstamp |= ((u64)FIELD_GET(REG_LL_PROXY_H_TS_HIGH, reg_ll_high)) << 32;
 
 	/* Devices using this interface always verify the timestamp differs
-	 * relative to the last cached timestamp value.
+	 * relative to the last cached timestamp value. A retained slot is
+	 * drained with whatever it holds, which is cached so that a later
+	 * request on this index does not take it for a new timestamp.
 	 */
-	if (raw_tstamp == tx->tstamps[idx].cached_tstamp) {
+	if (raw_tstamp == tx->tstamps[idx].cached_tstamp &&
+	    !tx->tstamps[idx].retained) {
 		/* A Tx timestamp interrupt seen while this request was in
 		 * flight may be for this very slot, captured after the
 		 * firmware read it. Request it again then.
@@ -795,7 +912,7 @@ bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 			return true;
 		}
 
-		return ++tx->ll_ts_misses < bitmap_weight(tx->in_use, tx->len);
+		return ++tx->ll_ts_misses < ice_ptp_ll_ts_pending(tx);
 	}
 
 	tx->ll_ts_misses = 0;
@@ -912,6 +1029,7 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 		struct skb_shared_hwtstamps shhwtstamps = {};
 		u8 phy_idx = idx + tx->offset;
 		u64 raw_tstamp = 0, tstamp;
+		bool retained, quarantined;
 		bool drop_ts = !link_up;
 		struct sk_buff *skb;
 
@@ -921,12 +1039,25 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 		 */
 		smp_rmb();
 
+		retained = tx->tstamps[idx].retained;
+
+		/* Only a full flush releases a quarantined slot */
+		spin_lock_irqsave(&tx->lock, flags);
+		quarantined = ice_ptp_tx_slot_quarantined(tx, idx);
+		spin_unlock_irqrestore(&tx->lock, flags);
+		if (quarantined)
+			continue;
+
 		/* Drop packets which have waited for more than 2 seconds */
 		if (time_is_before_jiffies(tx->tstamps[idx].start + 2 * HZ)) {
 			drop_ts = true;
 
-			/* Count the number of Tx timestamps that timed out */
-			pf->ptp.tx_hwtstamp_timeouts++;
+			/* Count the number of Tx timestamps that timed out.
+			 * A retained slot was counted when its SKB was
+			 * dropped.
+			 */
+			if (!retained)
+				pf->ptp.tx_hwtstamp_timeouts++;
 		}
 
 		/* Only read a timestamp from the PHY if its marked as ready
@@ -950,6 +1081,42 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 		err = ice_read_phy_tstamp(hw, tx->block, phy_idx, &raw_tstamp);
 		if (err && !drop_ts)
 			continue;
+
+		/* A retained slot may still hold the timestamp of a dropped
+		 * packet, which a later request on this index would take for
+		 * its own. Keep it until it is read, and retry on the next
+		 * pass, as a failed read is retried for any other slot, up to
+		 * ICE_PTP_TX_DRAIN_TRIES times.
+		 */
+		if (err && retained) {
+			spin_lock_irqsave(&tx->lock, flags);
+			quarantined = test_bit(idx, tx->in_use) &&
+				      ++tx->tstamps[idx].drain_tries ==
+				      ICE_PTP_TX_DRAIN_TRIES;
+			spin_unlock_irqrestore(&tx->lock, flags);
+			if (!quarantined)
+				continue;
+
+			/* Its ready bit would otherwise keep re-arming the Tx
+			 * timestamp interrupt. Once the PHY slot is cleared,
+			 * nothing is left to drain.
+			 */
+			if (!tx->has_ready_bitmap ||
+			    ice_clear_phy_tstamp(hw, tx->block, phy_idx)) {
+				dev_warn(ice_pf_to_dev(pf),
+					 "Could not drain Tx timestamp index %u, keeping it reserved\n",
+					 idx);
+				continue;
+			}
+
+			spin_lock_irqsave(&tx->lock, flags);
+			if (test_bit(idx, tx->in_use)) {
+				clear_bit(idx, tx->in_use);
+				clear_bit(idx, tx->stale);
+			}
+			spin_unlock_irqrestore(&tx->lock, flags);
+			continue;
+		}
 
 		ice_trace(tx_tstamp_fw_done, tx->tstamps[idx].skb, idx);
 
@@ -1086,9 +1253,8 @@ ice_ptp_alloc_tx_tracker(struct ice_ptp_tx *tx)
  * the clock after a CORER, GLOBR or EMPR rebuild, see
  * ice_ptp_flush_port_tx_tracker(), and through
  * ice_ptp_flush_serviced_tx_trackers() when the outstanding timestamps cannot
- * be completed, which may happen with tx->init still set and the hardware
- * not usable. The tracker remains usable afterwards unless the caller has
- * cleared tx->init.
+ * be completed, with tx->init still set. The tracker remains usable
+ * afterwards unless the caller has cleared tx->init.
  */
 static void
 ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
@@ -1142,9 +1308,11 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 		clear_bit(idx, tx->stale);
 
 		/* Count the number of Tx timestamps flushed. Under tx->lock, as
-		 * the same tracker can be flushed concurrently.
+		 * the same tracker can be flushed concurrently. A retained slot
+		 * was already counted by ice_ptp_drop_tx_tracker_skbs().
 		 */
-		pf->ptp.tx_hwtstamp_flushed++;
+		if (!tx->tstamps[idx].retained)
+			pf->ptp.tx_hwtstamp_flushed++;
 		spin_unlock_irqrestore(&tx->lock, flags);
 
 		/* Free the SKB after we've cleared the bit */
@@ -1201,14 +1369,60 @@ static void ice_ptp_flush_port_tx_tracker(struct ice_ptp_port *port)
 }
 
 /**
+ * ice_ptp_drop_tx_tracker_skbs - Drop the SKBs of outstanding Tx timestamps
+ * @pf: Board private structure
+ * @tx: the tracker
+ *
+ * Free the SKBs of all outstanding Tx timestamp requests, but keep their
+ * slots in use and mark them stale, without accessing the hardware. Used
+ * when the hardware may not be usable, so the PHY timestamp slots can be
+ * neither read nor cleared. Releasing an index whose slot may still hold an
+ * unread timestamp would let a later request on that index complete with
+ * it. If PTP becomes READY again, the stale slots are read and discarded
+ * before their index is reused. Only on devices with a Tx timestamp ready
+ * bitmap may they be dropped unread once they expire, when the bitmap shows
+ * that nothing was captured. A slot whose read fails is kept and read again
+ * later, and quarantined after a few attempts, see
+ * ice_ptp_tx_slot_quarantined().
+ */
+static void ice_ptp_drop_tx_tracker_skbs(struct ice_pf *pf,
+					 struct ice_ptp_tx *tx)
+{
+	unsigned long flags;
+	u8 idx;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	if (!tx->in_use) {
+		spin_unlock_irqrestore(&tx->lock, flags);
+		return;
+	}
+
+	for_each_set_bit(idx, tx->in_use, tx->len) {
+		struct sk_buff *skb = tx->tstamps[idx].skb;
+
+		if (!skb)
+			continue;
+
+		tx->tstamps[idx].skb = NULL;
+		tx->tstamps[idx].retained = true;
+		tx->tstamps[idx].drain_tries = 0;
+		set_bit(idx, tx->stale);
+		pf->ptp.tx_hwtstamp_flushed++;
+		dev_kfree_skb_any(skb);
+	}
+	spin_unlock_irqrestore(&tx->lock, flags);
+}
+
+/**
  * ice_ptp_flush_all_tx_tracker - Flush all timestamp trackers on this clock
  * @pf: Board private structure
+ * @keep_slots: only drop the SKBs, see ice_ptp_drop_tx_tracker_skbs()
  *
  * Called by the clock owner to flush all the Tx timestamp trackers associated
  * with the clock.
  */
 static void
-ice_ptp_flush_all_tx_tracker(struct ice_pf *pf)
+ice_ptp_flush_all_tx_tracker(struct ice_pf *pf, bool keep_slots)
 {
 	struct ice_port_list *ports = &pf->adapter->ports;
 	struct ice_ptp_port *port;
@@ -1219,7 +1433,11 @@ ice_ptp_flush_all_tx_tracker(struct ice_pf *pf)
 				 srcu_read_lock_held(&ports->srcu)) {
 		if (!kref_get_unless_zero(&port->ref))
 			continue;
-		ice_ptp_flush_port_tx_tracker(port);
+		if (keep_slots)
+			ice_ptp_drop_tx_tracker_skbs(ptp_port_to_pf(port),
+						     &port->tx);
+		else
+			ice_ptp_flush_port_tx_tracker(port);
 		kref_put(&port->ref, ice_ptp_release_port_srcu);
 	}
 	srcu_read_unlock(&ports->srcu, srcu_idx);
@@ -1228,6 +1446,7 @@ ice_ptp_flush_all_tx_tracker(struct ice_pf *pf)
 /**
  * ice_ptp_flush_serviced_tx_trackers - Flush the Tx trackers this PF services
  * @pf: Board private structure
+ * @keep_slots: only drop the SKBs, see ice_ptp_drop_tx_tracker_skbs()
  *
  * Flush every tracker on the clock in ICE_PTP_TX_INTERRUPT_ALL mode, the PF's
  * own tracker in ICE_PTP_TX_INTERRUPT_SELF mode, and nothing in
@@ -1235,16 +1454,24 @@ ice_ptp_flush_all_tx_tracker(struct ice_pf *pf)
  *
  * Context: PTP must not be READY, see ice_ptp_abort_ll_ts_req().
  */
-static void ice_ptp_flush_serviced_tx_trackers(struct ice_pf *pf)
+static void ice_ptp_flush_serviced_tx_trackers(struct ice_pf *pf,
+					       bool keep_slots)
 {
 	struct ice_ptp *ptp = &pf->ptp;
 
-	/* The flush reads timestamps through the low latency interface */
+	/* The flush reads timestamps through the low latency interface, and
+	 * the other users of the interface must not wait for a request which
+	 * the hardware may never complete.
+	 */
 	ice_ptp_abort_ll_ts_req(pf);
 
 	if (ptp->tx_interrupt_mode == ICE_PTP_TX_INTERRUPT_ALL)
-		ice_ptp_flush_all_tx_tracker(pf);
-	else if (ptp->tx_interrupt_mode == ICE_PTP_TX_INTERRUPT_SELF)
+		ice_ptp_flush_all_tx_tracker(pf, keep_slots);
+	else if (ptp->tx_interrupt_mode != ICE_PTP_TX_INTERRUPT_SELF)
+		return;
+	else if (keep_slots)
+		ice_ptp_drop_tx_tracker_skbs(pf, &ptp->port.tx);
+	else
 		ice_ptp_flush_tx_tracker(pf, &ptp->port.tx);
 }
 
@@ -3180,6 +3407,7 @@ s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 		 * requests.
 		 */
 		tx->tstamps[idx].start = jiffies;
+		tx->tstamps[idx].retained = false;
 		tx->tstamps[idx].skb = skb_get(skb);
 		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
 		clear_bit(idx, tx->stale);
@@ -3226,16 +3454,19 @@ void ice_ptp_process_ts(struct ice_pf *pf)
 
 static bool ice_port_has_timestamps(struct ice_ptp_tx *tx)
 {
-	bool more_timestamps;
+	unsigned int idx;
 
 	scoped_guard(spinlock_irqsave, &tx->lock) {
 		if (!tx->init)
 			return false;
 
-		more_timestamps = !bitmap_empty(tx->in_use, tx->len);
+		/* Quarantined slots are no longer processed */
+		for_each_set_bit(idx, tx->in_use, tx->len)
+			if (!ice_ptp_tx_slot_quarantined(tx, idx))
+				return true;
 	}
 
-	return more_timestamps;
+	return false;
 }
 
 static bool ice_any_port_has_timestamps(struct ice_pf *pf)
@@ -3578,6 +3809,11 @@ static void ice_ptp_prepare_rebuild_sec(struct ice_pf *pf, bool rebuild,
  * ice_ptp_prepare_for_reset - Prepare PTP for reset
  * @pf: Board private structure
  * @reset_type: the reset type being performed
+ *
+ * A PF reset only stops the timestamping of this PF. If PTP is already
+ * RESETTING after only that, because the PF reset or the rebuild after a
+ * reset failed, complete the preparation for any other reset, which also
+ * stops the periodic outputs and the source timer.
  */
 void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 {
@@ -3585,18 +3821,27 @@ void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 	struct ice_hw *hw = &pf->hw;
 	u8 src_tmr;
 
-	if (ptp->state != ICE_PTP_READY)
+	if (ptp->state == ICE_PTP_READY) {
+		WRITE_ONCE(ptp->state, ICE_PTP_RESETTING);
+
+		/* Disable timestamping for both Tx and Rx */
+		ice_ptp_disable_timestamp_mode(pf);
+
+		kthread_cancel_delayed_work_sync(&ptp->work);
+
+		if (hw->mac_type == ICE_MAC_GENERIC)
+			kthread_cancel_delayed_work_sync(&ptp->port.ov_work);
+
+		ptp->global_prep_pending = true;
+	} else if (ptp->state != ICE_PTP_RESETTING ||
+		   !ptp->global_prep_pending) {
 		return;
-
-	WRITE_ONCE(ptp->state, ICE_PTP_RESETTING);
-
-	/* Disable timestamping for both Tx and Rx */
-	ice_ptp_disable_timestamp_mode(pf);
-
-	kthread_cancel_delayed_work_sync(&ptp->work);
+	}
 
 	if (reset_type == ICE_RESET_PFR)
 		return;
+
+	ptp->global_prep_pending = false;
 
 	if (ice_pf_src_tmr_owned(pf) && hw->mac_type == ICE_MAC_GENERIC_3K_E825)
 		ice_ptp_prepare_rebuild_sec(pf, false, reset_type);
@@ -3668,7 +3913,7 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	/* Flush software tracking of any outstanding timestamps since we're
 	 * about to flush the PHY timestamp block.
 	 */
-	ice_ptp_flush_all_tx_tracker(pf);
+	ice_ptp_flush_all_tx_tracker(pf, false);
 
 	/* Enable quad interrupts */
 	err = ice_ptp_cfg_phy_interrupt(pf, true, 1);
@@ -3703,13 +3948,14 @@ void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 		return;
 	}
 
-	if (ptp->state == ICE_PTP_READY) {
-		ice_ptp_prepare_for_reset(pf, reset_type);
-	} else if (ptp->state != ICE_PTP_RESETTING) {
+	if (ptp->state != ICE_PTP_READY && ptp->state != ICE_PTP_RESETTING) {
 		err = -EINVAL;
 		dev_err(ice_pf_to_dev(pf), "PTP was not initialized\n");
 		goto err;
 	}
+
+	/* Also completes a preparation done only for a PF reset */
+	ice_ptp_prepare_for_reset(pf, reset_type);
 
 	/* The reset is complete, any low latency request in flight is lost */
 	ice_ptp_abort_ll_ts_req(pf);
@@ -3720,6 +3966,9 @@ void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 			goto err;
 	}
 
+	ice_ptp_restart_tx_drain(&ptp->port.tx);
+
+	ptp->global_prep_pending = false;
 	WRITE_ONCE(ptp->state, ICE_PTP_READY);
 
 	dev_info(ice_pf_to_dev(pf), "PTP reset successful\n");
@@ -3729,9 +3978,39 @@ err:
 	WRITE_ONCE(ptp->state, ICE_PTP_ERROR);
 
 	/* Nothing processes Tx timestamps in ERROR, drop the accepted ones */
-	ice_ptp_flush_serviced_tx_trackers(pf);
+	ice_ptp_flush_serviced_tx_trackers(pf, false);
 
 	dev_err(ice_pf_to_dev(pf), "PTP reset failed %d\n", err);
+}
+
+/**
+ * ice_ptp_reset_failed - Release Tx timestamps after a failed device reset
+ * @pf: Board private structure
+ *
+ * Called when a device reset or the rebuild after it fails. If the failure
+ * happened after ice_ptp_rebuild() set PTP READY, the timestamp mode is not
+ * restored and the periodic work is not queued, so nothing services the Tx
+ * trackers. Move PTP back to ICE_PTP_RESETTING in that case, as the reset
+ * did not complete. In ICE_PTP_RESETTING, Tx timestamps are neither
+ * processed nor accepted, so release the SKBs of the outstanding requests. A
+ * later successful rebuild can still bring PTP back to READY. The hardware
+ * may not be usable, so keep the timestamp slots reserved until then.
+ */
+void ice_ptp_reset_failed(struct ice_pf *pf)
+{
+	/* PFR only stops this PF's timestamping, the clock is left running */
+	if (READ_ONCE(pf->ptp.state) == ICE_PTP_READY)
+		ice_ptp_prepare_for_reset(pf, ICE_RESET_PFR);
+
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_RESETTING)
+		return;
+
+	/* Wait for a Tx timestamp processor which may still have seen READY,
+	 * so that it does not release a slot the SKB drop retains.
+	 */
+	synchronize_irq(pf->oicr_irq.virq);
+
+	ice_ptp_flush_serviced_tx_trackers(pf, true);
 }
 
 static void ice_ptp_setup_adapter(struct ice_pf *pf)
