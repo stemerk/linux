@@ -1399,7 +1399,21 @@ static void ice_ptp_tx_tstamp_owner(struct ice_pf *pf)
 		if (!kref_get_unless_zero(&port->ref))
 			continue;
 
-		ice_ptp_process_tx_tstamp(tx);
+		/* Do not read the timestamp memory of the port while its PHY
+		 * timestamping block is restarted. The restart sweeps the
+		 * timestamp memory with the PHY soft reset, and a read
+		 * meanwhile could desync the counter of outstanding Tx
+		 * timestamps of the PHY and stop the Tx timestamp interrupts.
+		 * Skip the port rather than wait for the restart, which would
+		 * delay the other ports. Its requests in flight are stale and
+		 * new ones are disabled until the restart completes, which then
+		 * triggers the Tx timestamp interrupt again, see
+		 * ice_ptp_kick_tx_tstamp_owner().
+		 */
+		if (mutex_trylock(&port->phy_ts_lock)) {
+			ice_ptp_process_tx_tstamp(tx);
+			mutex_unlock(&port->phy_ts_lock);
+		}
 
 		kref_put(&port->ref, ice_ptp_release_port_srcu);
 	}
@@ -1605,7 +1619,12 @@ static void ice_ptp_flush_port_tx_tracker(struct ice_ptp_port *port)
 		tx->ll_ts_inhibit++;
 
 	ice_ptp_abort_ll_ts_req(pf);
-	ice_ptp_flush_tx_tracker(pf, tx);
+
+	/* The flush reads the timestamp memory of the port, which its PF may
+	 * be sweeping with a PHY timer start, see ice_ptp_tx_tstamp_owner().
+	 */
+	scoped_guard(mutex, &port->phy_ts_lock)
+		ice_ptp_flush_tx_tracker(pf, tx);
 
 	scoped_guard(spinlock_irqsave, &tx->lock)
 		tx->ll_ts_inhibit--;
@@ -2285,6 +2304,33 @@ ice_ptp_port_phy_stop(struct ice_ptp_port *ptp_port)
 }
 
 /**
+ * ice_ptp_kick_tx_tstamp_owner - Have the clock owner read Tx timestamps
+ * @pf: Board private structure of the PF owning the port
+ *
+ * The clock owner skips a port while its E825 PHY timer is started, see
+ * ice_ptp_tx_tstamp_owner(). A timestamp latched meanwhile, for instance the
+ * one of a stale request whose frame goes out once the TSU is reprogrammed,
+ * is then left unread, and the PHY does not raise the Tx timestamp interrupt
+ * again until the timestamp memory is read. Trigger the Tx timestamp
+ * interrupt of the clock owner, so that it does not wait for the periodic
+ * work. The control PF pointer is protected by RCU, see
+ * ice_ptp_cleanup_adapter().
+ */
+static void ice_ptp_kick_tx_tstamp_owner(struct ice_pf *pf)
+{
+	struct ice_pf *ctrl_pf;
+
+	guard(rcu)();
+	ctrl_pf = ice_get_ctrl_pf(pf);
+	if (!ctrl_pf || READ_ONCE(ctrl_pf->ptp.state) != ICE_PTP_READY ||
+	    ctrl_pf->ptp.tx_interrupt_mode != ICE_PTP_TX_INTERRUPT_ALL)
+		return;
+
+	wr32(&ctrl_pf->hw, PFINT_OICR, PFINT_OICR_TSYN_TX_M);
+	ice_flush(&ctrl_pf->hw);
+}
+
+/**
  * ice_ptp_port_phy_restart - (Re)start and calibrate PHY timestamping
  * @ptp_port: PTP port for which the PHY start is set
  *
@@ -2345,7 +2391,16 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 
 		ice_ptp_mark_tx_tracker_stale(&ptp_port->tx);
 
-		err = ice_start_phy_timer_eth56g(hw, port);
+		/* The soft reset sweeps the timestamp memory, which must not
+		 * be read meanwhile, see ice_ptp_tx_tstamp_owner()
+		 */
+		scoped_guard(mutex, &ptp_port->phy_ts_lock)
+			err = ice_start_phy_timer_eth56g(hw, port);
+
+		/* The owner may have skipped the port meanwhile, whether or
+		 * not the start succeeded.
+		 */
+		ice_ptp_kick_tx_tstamp_owner(pf);
 		if (err)
 			break;
 
@@ -4389,7 +4444,12 @@ static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
 	if (ice_pf_src_tmr_owned(pf) && hw->mac_type == ICE_MAC_GENERIC_3K_E825)
 		ice_ptp_prepare_rebuild_sec(pf, false, reset_type);
 
-	ice_ptp_release_tx_tracker(pf, &pf->ptp.port.tx);
+	/* The clock owner may process this port's tracker under its
+	 * phy_ts_lock, see ice_ptp_tx_tstamp_owner(). Detach it under the
+	 * same lock.
+	 */
+	scoped_guard(mutex, &pf->ptp.port.phy_ts_lock)
+		ice_ptp_release_tx_tracker(pf, &pf->ptp.port.tx);
 
 	/* Disable periodic outputs */
 	ice_ptp_disable_all_perout(pf, false);
@@ -4457,6 +4517,53 @@ static int ice_ptp_init_tspll(struct ice_pf *pf)
 }
 
 /**
+ * ice_ptp_init_phc_locked - Initialize the PHC with no PHY timer start running
+ * @pf: Board private structure of the clock owner
+ *
+ * On E825, the PHC initialization soft-resets every port, which must not
+ * overlap a PHY timer start of the same port by the PF owning it, see
+ * ice_ptp_port_phy_restart(). Hold the phy_ts_lock of every port meanwhile,
+ * with a reference to the port, so that it is not unlinked.
+ *
+ * Context: must hold pf->ptp.state_lock.
+ * Return: the result of ice_ptp_init_phc().
+ */
+static int ice_ptp_init_phc_locked(struct ice_pf *pf)
+{
+	/* An E825 adapter has 8 PFs, on one NAC or split over two */
+	struct ice_ptp_port *held[ICE_MAX_PORT_PER_PCI_DEV];
+	struct ice_port_list *ports = &pf->adapter->ports;
+	struct ice_ptp_port *port;
+	unsigned int n = 0;
+	int srcu_idx, err;
+
+	lockdep_assert_held(&pf->ptp.state_lock);
+
+	if (pf->hw.mac_type != ICE_MAC_GENERIC_3K_E825)
+		return ice_ptp_init_phc(&pf->hw);
+
+	srcu_idx = srcu_read_lock(&ports->srcu);
+	list_for_each_entry_srcu(port, &ports->list, list_node,
+				 srcu_read_lock_held(&ports->srcu)) {
+		if (n == ARRAY_SIZE(held) || !kref_get_unless_zero(&port->ref))
+			continue;
+
+		mutex_lock_nest_lock(&port->phy_ts_lock, &pf->ptp.state_lock);
+		held[n++] = port;
+	}
+	srcu_read_unlock(&ports->srcu, srcu_idx);
+
+	err = ice_ptp_init_phc(&pf->hw);
+
+	while (n--) {
+		mutex_unlock(&held[n]->phy_ts_lock);
+		kref_put(&held[n]->ref, ice_ptp_release_port_srcu);
+	}
+
+	return err;
+}
+
+/**
  * ice_ptp_rebuild_owner - Initialize PTP clock owner after reset
  * @pf: Board private structure
  *
@@ -4471,7 +4578,7 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	u64 phc_time, mono_ns;
 	int err;
 
-	err = ice_ptp_init_phc(hw);
+	err = ice_ptp_init_phc_locked(pf);
 	if (err)
 		return err;
 
@@ -4785,7 +4892,7 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 	struct timespec64 ts;
 	int err;
 
-	err = ice_ptp_init_phc(hw);
+	err = ice_ptp_init_phc_locked(pf);
 	if (err) {
 		dev_err(ice_pf_to_dev(pf), "Failed to initialize PHC, err %d\n",
 			err);
@@ -4896,8 +5003,6 @@ static void ice_ptp_deinit_work(struct ice_ptp *ptp)
 static int ice_ptp_init_port(struct ice_pf *pf, struct ice_ptp_port *ptp_port)
 {
 	struct ice_hw *hw = &pf->hw;
-
-	mutex_init(&ptp_port->ps_lock);
 
 	switch (hw->mac_type) {
 	case ICE_MAC_E810:
@@ -5074,7 +5179,7 @@ void ice_ptp_init(struct ice_pf *pf)
 	 */
 	err = ice_ptp_init_port(pf, &ptp->port);
 	if (err)
-		goto err_init_port;
+		goto err_release_clock;
 
 	err = ice_ptp_setup_pf(pf);
 	if (err)
@@ -5117,12 +5222,9 @@ void ice_ptp_init(struct ice_pf *pf)
 err_setup_pf:
 	/* ice_ptp_setup_pf() failed before publishing the port, so
 	 * ice_ptp_cleanup_pf() must not run; release what
-	 * ice_ptp_init_port() allocated and destroy the lock it
-	 * initialized.
+	 * ice_ptp_init_port() allocated.
 	 */
 	ice_ptp_release_tx_tracker(pf, &ptp->port.tx);
-err_init_port:
-	mutex_destroy(&ptp->port.ps_lock);
 	goto err_release_clock;
 
 err_after_unlock:
@@ -5222,8 +5324,6 @@ void ice_ptp_release(struct ice_pf *pf)
 		ice_ptp_disable_all_extts(pf);
 	}
 
-	mutex_destroy(&ptp->port.ps_lock);
-
 	/* This also synchronizes the miscellaneous and low latency timestamp
 	 * interrupts, so that no timestamp processing runs against the tracker
 	 * being freed, and abandons a low latency request in flight, so that
@@ -5237,6 +5337,21 @@ void ice_ptp_release(struct ice_pf *pf)
 	ice_ptp_cleanup_adapter(pf);
 	if (ice_ptp_unregister_clock(pf))
 		dev_info(ice_pf_to_dev(pf), "Removed PTP clock\n");
+
+	/* A PHY restart which found PTP READY before the state changed may
+	 * still be running, see ice_ptp_port_phy_restart(). It holds the port
+	 * ps_lock throughout, which ice_ptp_port_phy_stop() was taken with on
+	 * the READY path, so wait for it on the others. On E82x, it may have
+	 * queued the offset work after it was cancelled above, so cancel it
+	 * again before the kworker is destroyed.
+	 */
+	if (!was_ready) {
+		mutex_lock(&ptp->port.ps_lock);
+		mutex_unlock(&ptp->port.ps_lock);
+
+		if (ptp->kworker && pf->hw.mac_type == ICE_MAC_GENERIC)
+			kthread_cancel_delayed_work_sync(&ptp->port.ov_work);
+	}
 
 	ice_ptp_deinit_work(ptp);
 }

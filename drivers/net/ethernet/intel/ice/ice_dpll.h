@@ -164,8 +164,9 @@ struct ice_dpll {
  *
  *   PTP hardware access path:
  *
- *     adapter->ptp_lock
- *       -> adapter->cgu_r9_lock
+ *     ptp_port->phy_ts_lock
+ *       -> adapter->ptp_lock
+ *         -> adapter->cgu_r9_lock
  *
  *   PTP state path (reset preparation, init, rebuild and PHC time
  *   changes):
@@ -174,9 +175,9 @@ struct ice_dpll {
  *       -> PTP hardware semaphore path above
  *       -> adapter->cgu_r9_lock
  *
- *   - ice_ptp_port_phy_restart() takes pf->ptp.port.ps_lock and reaches
- *     adapter->ptp_lock via ice_start_phy_timer_eth56g() or
- *     ice_start_phy_timer_e82x().
+ *   - ice_ptp_port_phy_restart() takes pf->ptp.port.ps_lock, and
+ *     ice_start_phy_timer_eth56g() runs under ptp_port->phy_ts_lock,
+ *     reaching adapter->ptp_lock from there.
  *   - @lock serializes all DPLL state mutations on this PF. When the
  *     controlling PF's lock must also be taken (e.g. updating the shared
  *     tx_refclks usage map), acquire pf->dplls.lock first, then

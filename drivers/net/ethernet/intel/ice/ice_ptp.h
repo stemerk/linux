@@ -171,8 +171,15 @@ struct ice_ptp_tx {
  * @ref: reference counter for use with adapter ports list
  * @tx: Tx timestamp tracking for this port
  * @ov_work: delayed work task for tracking when PHY offset is valid
- * @ps_lock: mutex used to protect the overall PTP PHY start procedure
+ * @ps_lock: mutex used to protect the overall PTP PHY start procedure,
+ *           initialized at probe
  * @link_up: indicates whether the link is up
+ * @phy_ts_lock: serializes the accesses to the PHY timestamp memory of the
+ *               port by the clock owner, when it processes or flushes the
+ *               Tx timestamps of the port, with the E825 PHY timer start,
+ *               which sweeps it. Taken with the port ps_lock held on the
+ *               PHY timer start, and by the clock owner around the
+ *               PHC initialization. Initialized at probe.
  * @tx_fifo_busy_cnt: number of times the Tx FIFO was busy
  * @port_num: the port number this structure represents
  * @tx_clk: currently active Tx reference clock source
@@ -185,6 +192,7 @@ struct ice_ptp_port {
 	struct kthread_delayed_work ov_work;
 	struct mutex ps_lock; /* protects overall PTP PHY start procedure */
 	bool link_up;
+	struct mutex phy_ts_lock; /* see ice_ptp_tx_tstamp_owner() */
 	u8 tx_fifo_busy_cnt;
 	u8 port_num;
 	enum ice_e825c_ref_clk tx_clk;

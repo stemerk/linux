@@ -5194,6 +5194,15 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	if (err)
 		return err;
 
+	/* The service task may reach them after ice_ptp_release() */
+	err = devm_mutex_init(dev, &pf->ptp.port.ps_lock);
+	if (err)
+		return err;
+
+	err = devm_mutex_init(dev, &pf->ptp.port.phy_ts_lock);
+	if (err)
+		return err;
+
 	/* initialize Auxiliary index to invalid value */
 	pf->aux_idx = -1;
 
