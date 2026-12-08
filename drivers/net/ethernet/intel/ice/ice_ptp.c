@@ -187,16 +187,28 @@ static void ice_ptp_disable_timestamp_mode(struct ice_pf *pf)
 }
 
 /**
- * ice_ptp_restore_timestamp_mode - Restore timestamp configuration
+ * __ice_ptp_restore_timestamp_mode - Program the timestamp configuration
  * @pf: Board private structure
  *
- * Called at the end of rebuild to restore timestamp configuration after
- * a device reset.
+ * Program the Tx and Rx timestamping configuration in pf->ptp.tstamp_config
+ * into the device, unless PTP is not READY. Do not enable timestamping
+ * after ice_ptp_release() disabled it, or while nothing processes the
+ * timestamps or updates the cached PHC time. The state lock, which the
+ * release holds while it changes the state and disables timestamping,
+ * keeps the state from changing meanwhile.
+ *
+ * Context: must hold pf->ptp.state_lock.
+ * Return: 0 on success, -EAGAIN if PTP is not READY.
  */
-void ice_ptp_restore_timestamp_mode(struct ice_pf *pf)
+static int __ice_ptp_restore_timestamp_mode(struct ice_pf *pf)
 {
 	struct ice_hw *hw = &pf->hw;
 	bool enable_rx;
+
+	lockdep_assert_held(&pf->ptp.state_lock);
+
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
+		return -EAGAIN;
 
 	ice_ptp_cfg_tx_interrupt(pf);
 
@@ -208,6 +220,26 @@ void ice_ptp_restore_timestamp_mode(struct ice_pf *pf)
 	 */
 	wr32(hw, PFINT_OICR, PFINT_OICR_TSYN_TX_M);
 	ice_flush(hw);
+
+	return 0;
+}
+
+/**
+ * ice_ptp_restore_timestamp_mode - Restore timestamp configuration
+ * @pf: Board private structure
+ *
+ * Called at the end of rebuild to restore the timestamp configuration after
+ * a device reset, whatever the PTP state, and by ice_vsi_recfg_qs() to set up
+ * the reallocated Rx rings. Does nothing unless PTP is READY, see
+ * __ice_ptp_restore_timestamp_mode(). A later successful rebuild restores
+ * the configuration then.
+ *
+ * Context: Acquires pf->ptp.state_lock.
+ */
+void ice_ptp_restore_timestamp_mode(struct ice_pf *pf)
+{
+	guard(mutex)(&pf->ptp.state_lock);
+	__ice_ptp_restore_timestamp_mode(pf);
 }
 
 /**
@@ -3119,6 +3151,9 @@ int ice_ptp_hwtstamp_get(struct net_device *netdev,
  * ice_ptp_set_timestamp_mode - Setup driver for requested timestamp mode
  * @pf: Board private structure
  * @config: hwtstamp settings requested or saved
+ *
+ * Context: must hold pf->ptp.state_lock.
+ * Return: 0 on success, negative error code otherwise.
  */
 static int ice_ptp_set_timestamp_mode(struct ice_pf *pf,
 				      struct kernel_hwtstamp_config *config)
@@ -3159,9 +3194,7 @@ static int ice_ptp_set_timestamp_mode(struct ice_pf *pf,
 	}
 
 	/* Immediately update the device timestamping mode */
-	ice_ptp_restore_timestamp_mode(pf);
-
-	return 0;
+	return __ice_ptp_restore_timestamp_mode(pf);
 }
 
 /**
@@ -3179,7 +3212,11 @@ int ice_ptp_hwtstamp_set(struct net_device *netdev,
 	struct ice_pf *pf = ice_netdev_to_pf(netdev);
 	int err;
 
-	if (pf->ptp.state != ICE_PTP_READY)
+	/* Check the state and program the device under the state lock, so
+	 * that the configuration reported as set has reached the device.
+	 */
+	guard(mutex)(&pf->ptp.state_lock);
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
 		return -EAGAIN;
 
 	err = ice_ptp_set_timestamp_mode(pf, config);
@@ -3936,19 +3973,34 @@ static void ice_ptp_periodic_work(struct kthread_work *work)
  *
  * Helper function to queue PTP periodic work after VSI rebuild completes.
  * This ensures that PTP work only runs when VSI structures are ready.
+ *
+ * Context: Acquires pf->ptp.state_lock, so that ice_ptp_release() cannot
+ * destroy the kworker between the state check and the queueing.
  */
 void ice_ptp_queue_work(struct ice_pf *pf)
 {
-	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags) &&
-	    pf->ptp.state == ICE_PTP_READY)
+	if (!test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
+		return;
+
+	guard(mutex)(&pf->ptp.state_lock);
+	if (pf->ptp.state == ICE_PTP_READY)
 		kthread_queue_delayed_work(pf->ptp.kworker, &pf->ptp.work, 0);
 }
+
+static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
+					enum ice_reset_req reset_type);
+static void __ice_ptp_rebuild(struct ice_pf *pf,
+			      enum ice_reset_req reset_type);
 
 /**
  * ice_ptp_prepare_rebuild_sec - Prepare second NAC for PTP reset or rebuild
  * @pf: Board private structure
  * @rebuild: rebuild if true, prepare if false
  * @reset_type: the reset type being performed
+ *
+ * Context: Called with the state lock of @pf, the clock owner, held.
+ * Acquires the state lock of each secondary PF under it to rebuild it, and
+ * only tries to acquire it to prepare it, skipping a PF which holds it.
  */
 static void ice_ptp_prepare_rebuild_sec(struct ice_pf *pf, bool rebuild,
 					enum ice_reset_req reset_type)
@@ -3971,9 +4023,18 @@ static void ice_ptp_prepare_rebuild_sec(struct ice_pf *pf, bool rebuild,
 				 * 1. Ensure secondary PFs' VSIs are rebuilt
 				 * 2. Call ice_ptp_queue_work(peer_pf) after VSI rebuild
 				 */
-				ice_ptp_rebuild(peer_pf, reset_type);
-			} else {
-				ice_ptp_prepare_for_reset(peer_pf, reset_type);
+				mutex_lock_nested(&peer_pf->ptp.state_lock,
+						  SINGLE_DEPTH_NESTING);
+				__ice_ptp_rebuild(peer_pf, reset_type);
+				mutex_unlock(&peer_pf->ptp.state_lock);
+			} else if (mutex_trylock(&peer_pf->ptp.state_lock)) {
+				/* A busy peer may be finishing its own rebuild,
+				 * which nothing would follow if it were prepared
+				 * again here.
+				 */
+				__ice_ptp_prepare_for_reset(peer_pf,
+							    reset_type);
+				mutex_unlock(&peer_pf->ptp.state_lock);
 			}
 		}
 
@@ -3983,7 +4044,7 @@ static void ice_ptp_prepare_rebuild_sec(struct ice_pf *pf, bool rebuild,
 }
 
 /**
- * ice_ptp_prepare_for_reset - Prepare PTP for reset
+ * __ice_ptp_prepare_for_reset - Prepare PTP for reset
  * @pf: Board private structure
  * @reset_type: the reset type being performed
  *
@@ -3991,12 +4052,17 @@ static void ice_ptp_prepare_rebuild_sec(struct ice_pf *pf, bool rebuild,
  * RESETTING after only that, because the PF reset or the rebuild after a
  * reset failed, complete the preparation for any other reset, which also
  * stops the periodic outputs and the source timer.
+ *
+ * Context: must hold pf->ptp.state_lock.
  */
-void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
+static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
+					enum ice_reset_req reset_type)
 {
 	struct ice_ptp *ptp = &pf->ptp;
 	struct ice_hw *hw = &pf->hw;
 	u8 src_tmr;
+
+	lockdep_assert_held(&ptp->state_lock);
 
 	if (ptp->state == ICE_PTP_READY) {
 		WRITE_ONCE(ptp->state, ICE_PTP_RESETTING);
@@ -4035,6 +4101,25 @@ void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 
 	/* Acquire PHC and system timer to restore after reset */
 	ptp->reset_time = ktime_get_real_ns();
+}
+
+/**
+ * ice_ptp_prepare_for_reset - Prepare PTP for reset
+ * @pf: Board private structure
+ * @reset_type: the reset type being performed
+ *
+ * Context: Acquires pf->ptp.state_lock, so that the PTP state does not
+ * change while ice_ptp_release() tears PTP down. On an E825 clock owner, for
+ * resets other than a PF reset, also acquires the state lock of each
+ * secondary PF under it, see ice_ptp_prepare_rebuild_sec(). Takes no lock
+ * shared with the other PFs, as a PF which still has to prepare must not
+ * wait for the rebuild of another PF: the clock owner may have turned the
+ * source timer back on by then.
+ */
+void ice_ptp_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
+{
+	guard(mutex)(&pf->ptp.state_lock);
+	__ice_ptp_prepare_for_reset(pf, reset_type);
 }
 
 /**
@@ -4111,14 +4196,19 @@ err_unlock:
 }
 
 /**
- * ice_ptp_rebuild - Initialize PTP hardware clock support after reset
+ * __ice_ptp_rebuild - Initialize PTP hardware clock support after reset
  * @pf: Board private structure
  * @reset_type: the reset type being performed
+ *
+ * Context: must hold pf->ptp.state_lock.
  */
-void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
+static void __ice_ptp_rebuild(struct ice_pf *pf,
+			      enum ice_reset_req reset_type)
 {
 	struct ice_ptp *ptp = &pf->ptp;
 	int err;
+
+	lockdep_assert_held(&ptp->state_lock);
 
 	if (ptp->state == ICE_PTP_UNINIT) {
 		dev_dbg(ice_pf_to_dev(pf), "PTP was not initialized, skipping rebuild\n");
@@ -4132,7 +4222,7 @@ void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	}
 
 	/* Also completes a preparation done only for a PF reset */
-	ice_ptp_prepare_for_reset(pf, reset_type);
+	__ice_ptp_prepare_for_reset(pf, reset_type);
 
 	/* The reset is complete, any low latency request in flight is lost */
 	ice_ptp_abort_ll_ts_req(pf);
@@ -4179,6 +4269,22 @@ err:
 }
 
 /**
+ * ice_ptp_rebuild - Initialize PTP hardware clock support after reset
+ * @pf: Board private structure
+ * @reset_type: the reset type being performed
+ *
+ * Context: Acquires pf->ptp.state_lock for the whole rebuild, which
+ * ice_ptp_release() and ice_ptp_init() also hold while they change the
+ * state, so that neither runs in the middle of the rebuild, and a rebuild
+ * after the release sees PTP uninitialized.
+ */
+void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
+{
+	guard(mutex)(&pf->ptp.state_lock);
+	__ice_ptp_rebuild(pf, reset_type);
+}
+
+/**
  * ice_ptp_reset_failed - Release Tx timestamps after a failed device reset
  * @pf: Board private structure
  *
@@ -4190,12 +4296,16 @@ err:
  * processed nor accepted, so release the SKBs of the outstanding requests. A
  * later successful rebuild can still bring PTP back to READY. The hardware
  * may not be usable, so keep the timestamp slots reserved until then.
+ *
+ * Context: Acquires pf->ptp.state_lock.
  */
 void ice_ptp_reset_failed(struct ice_pf *pf)
 {
+	guard(mutex)(&pf->ptp.state_lock);
+
 	/* PFR only stops this PF's timestamping, the clock is left running */
 	if (READ_ONCE(pf->ptp.state) == ICE_PTP_READY)
-		ice_ptp_prepare_for_reset(pf, ICE_RESET_PFR);
+		__ice_ptp_prepare_for_reset(pf, ICE_RESET_PFR);
 
 	if (READ_ONCE(pf->ptp.state) != ICE_PTP_RESETTING)
 		return;
@@ -4509,6 +4619,15 @@ void ice_ptp_init(struct ice_pf *pf)
 	struct ice_hw *hw = &pf->hw;
 	int err;
 
+	/* The service task is already running, and may be handling a reset,
+	 * for instance one signalled by the firmware or another PF. Keep
+	 * ice_ptp_rebuild() from running, and changing the state, while PTP is
+	 * initialized. Nothing taken below takes the state lock, and the
+	 * periodic work, which reset preparation cancels under it, does not
+	 * take it either.
+	 */
+	mutex_lock(&ptp->state_lock);
+
 	WRITE_ONCE(ptp->state, ICE_PTP_INITIALIZING);
 
 	if (hw->lane_num < 0) {
@@ -4560,13 +4679,18 @@ void ice_ptp_init(struct ice_pf *pf)
 		}
 	}
 
-	err = ice_ptp_setup_pf(pf);
-	if (err)
-		goto err_release_clock;
-
+	/* Initialize the locks, work items and Tx tracker of the port
+	 * before ice_ptp_setup_pf() publishes it to the clock owner, so
+	 * that an owner restarting the PHYs of all ports can never reach
+	 * a port whose locks are not initialized yet.
+	 */
 	err = ice_ptp_init_port(pf, &ptp->port);
 	if (err)
-		goto err_clean_pf;
+		goto err_init_port;
+
+	err = ice_ptp_setup_pf(pf);
+	if (err)
+		goto err_setup_pf;
 
 	if (ice_pf_src_tmr_owned(pf)) {
 		/* Restart the PHY timestamping block of this port and of
@@ -4598,13 +4722,22 @@ void ice_ptp_init(struct ice_pf *pf)
 	/* Start periodic work now that the state is READY */
 	kthread_queue_delayed_work(ptp->kworker, &ptp->work, 0);
 
+	mutex_unlock(&ptp->state_lock);
 	dev_info(ice_pf_to_dev(pf), "PTP init successful\n");
 	return;
 
-err_clean_pf:
+err_setup_pf:
+	/* ice_ptp_setup_pf() failed before publishing the port, so
+	 * ice_ptp_cleanup_pf() must not run; release what
+	 * ice_ptp_init_port() allocated and destroy the lock it
+	 * initialized.
+	 */
+	ice_ptp_release_tx_tracker(pf, &ptp->port.tx);
+err_init_port:
 	mutex_destroy(&ptp->port.ps_lock);
-	ice_ptp_cleanup_pf(pf);
-err_release_clock:
+	goto err_release_clock;
+
+err_after_unlock:
 	ice_ptp_cleanup_adapter(pf);
 	/* If we registered a PTP clock, release it */
 	if (pf->ptp.clock) {
@@ -4612,11 +4745,24 @@ err_release_clock:
 		WRITE_ONCE(pf->ptp.clock, NULL);
 	}
 	ice_ptp_deinit_work(ptp);
+	goto err_print;
+
+err_release_clock:
+	/* Drop the state lock before ptp_clock_unregister(), which waits
+	 * for PHC operations in progress. ice_ptp_rebuild() and reset
+	 * preparation then find PTP UNINIT.
+	 */
+	WRITE_ONCE(ptp->state, ICE_PTP_UNINIT);
+	mutex_unlock(&ptp->state_lock);
+	goto err_after_unlock;
+
 err_exit:
 	/* Keep ICE_PTP_UNINIT state to avoid ambiguity at driver unload
 	 * and to avoid duplicated resources release.
 	 */
 	WRITE_ONCE(ptp->state, ICE_PTP_UNINIT);
+	mutex_unlock(&ptp->state_lock);
+err_print:
 	dev_err(ice_pf_to_dev(pf), "PTP failed %d\n", err);
 }
 
@@ -4630,19 +4776,36 @@ err_exit:
 void ice_ptp_release(struct ice_pf *pf)
 {
 	struct ice_ptp *ptp = &pf->ptp;
-	enum ice_ptp_state state = READ_ONCE(ptp->state);
-	bool was_ready = state == ICE_PTP_READY;
+	enum ice_ptp_state state;
+	bool was_ready;
 
-	if (state == ICE_PTP_UNINIT)
-		return;
-
-	WRITE_ONCE(ptp->state, ICE_PTP_UNINIT);
-
-	/* Disable timestamping for both Tx and Rx before stopping the periodic
-	 * work, which keeps the cached PHC time used to extend Rx timestamps
-	 * up to date.
+	/* The service task may still be handling a reset, for instance on
+	 * devlink reload. ice_ptp_rebuild(), reset preparation, the reset
+	 * failure handling, ice_ptp_restore_timestamp_mode() and
+	 * ice_ptp_queue_work() all check and change the state under the state
+	 * lock. Taking it waits for a rebuild in progress, and once the state
+	 * is UNINIT, none of them reprograms the hardware or queues the
+	 * periodic work while PTP is torn down. Hold the state lock only for
+	 * the transition and for disabling timestamping, as the clock owner
+	 * takes it on secondary PFs while holding a reference to their port,
+	 * which ice_ptp_cleanup_pf() waits for. Of all these, only
+	 * ice_ptp_init() changes the state once it is UNINIT, and the devlink
+	 * lock keeps it from running concurrently with this.
 	 */
-	ice_ptp_disable_timestamp_mode(pf);
+	scoped_guard(mutex, &ptp->state_lock) {
+		state = READ_ONCE(ptp->state);
+		if (state == ICE_PTP_UNINIT)
+			return;
+
+		WRITE_ONCE(ptp->state, ICE_PTP_UNINIT);
+
+		/* Disable timestamping for both Tx and Rx before stopping the
+		 * periodic work, which keeps the cached PHC time used to
+		 * extend Rx timestamps up to date.
+		 */
+		ice_ptp_disable_timestamp_mode(pf);
+	}
+	was_ready = state == ICE_PTP_READY;
 
 	if (ptp->kworker)
 		kthread_cancel_delayed_work_sync(&ptp->work);

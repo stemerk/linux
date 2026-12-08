@@ -4076,7 +4076,8 @@ int ice_vsi_recfg_qs(struct ice_vsi *vsi, int new_rx, int new_tx, bool locked)
 	ice_vsi_open(vsi);
 	/* Rx rings are reallocated during VSI rebuild and lose their ptp_rx
 	 * flag. Restore timestamp mode so newly allocated rings are set up
-	 * for hardware Rx timestamping.
+	 * for hardware Rx timestamping. This does nothing unless PTP is
+	 * READY; otherwise the rebuild that makes it READY restores it.
 	 */
 	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
 		ice_ptp_restore_timestamp_mode(pf);
@@ -5188,6 +5189,9 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	 * takes it, in every configuration.
 	 */
 	spin_lock_init(&pf->ptp.port.tx.lock);
+	err = devm_mutex_init(dev, &pf->ptp.state_lock);
+	if (err)
+		return err;
 
 	/* initialize Auxiliary index to invalid value */
 	pf->aux_idx = -1;

@@ -248,7 +248,12 @@ struct ice_ptp_pin_desc {
  * struct ice_ptp - data used for integrating with CONFIG_PTP_1588_CLOCK
  * @state: current state of PTP state machine
  * @global_prep_pending: PTP is RESETTING, but was only prepared for a PF
- *                       reset, see ice_ptp_prepare_for_reset()
+ *                       reset, see ice_ptp_prepare_for_reset(). Protected
+ *                       by @state_lock
+ * @state_lock: serializes the state changes of ice_ptp_init(),
+ *              ice_ptp_rebuild(), reset preparation and failure handling,
+ *              and the timestamp mode updates and periodic work queueing,
+ *              against ice_ptp_release()
  * @tx_interrupt_mode: the TX interrupt mode for the PTP clock
  * @port: data for the PHY port initialization procedure
  * @work: delayed work function for periodic tasks
@@ -292,6 +297,7 @@ struct ice_ptp_pin_desc {
 struct ice_ptp {
 	enum ice_ptp_state state;
 	bool global_prep_pending;
+	struct mutex state_lock; /* see @state_lock above */
 	enum ice_ptp_tx_interrupt tx_interrupt_mode;
 	struct ice_ptp_port port;
 	struct kthread_delayed_work work;
