@@ -441,7 +441,8 @@ static bool ice_ptp_tx_slot_retained(struct ice_ptp_tx *tx, u8 idx)
  * ICE_PTP_TX_DRAIN_TRIES times without success. Its PHY slot may still hold the timestamp of a
  * dropped packet, so the index stays in use, but it is no longer requested.
  * The attempts start over after the next successful rebuild, see
- * ice_ptp_rebuild(), and a full flush of the tracker releases the index.
+ * ice_ptp_rebuild(), and a flush of the tracker which clears the PHY slot
+ * releases the index.
  *
  * Context: must hold tx->lock.
  */
@@ -1090,7 +1091,7 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx)
 
 		retained = tx->tstamps[idx].retained;
 
-		/* Only a full flush releases a quarantined slot */
+		/* Only a flush which clears its PHY slot releases it */
 		spin_lock_irqsave(&tx->lock, flags);
 		quarantined = ice_ptp_tx_slot_quarantined(tx, idx);
 		spin_unlock_irqrestore(&tx->lock, flags);
@@ -1304,6 +1305,14 @@ ice_ptp_alloc_tx_tracker(struct ice_ptp_tx *tx)
  * ice_ptp_flush_serviced_tx_trackers() when the outstanding timestamps cannot
  * be completed, with tx->init still set. The tracker remains usable
  * afterwards unless the caller has cleared tx->init.
+ *
+ * A slot whose PHY timestamp memory may hold a timestamp, and could not be
+ * cleared, is kept in use, retained, as by ice_ptp_drop_tx_tracker_skbs():
+ * a later request on its index could otherwise take that timestamp for its
+ * own. So is every pending slot if the ready bitmap cannot be read. On
+ * trackers without a Tx timestamp ready bitmap, cache the value a cleared
+ * slot reads back as, as the cached value tells whether a new timestamp was
+ * captured.
  */
 static void
 ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
@@ -1320,10 +1329,10 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 		dev_dbg(ice_pf_to_dev(pf), "Failed to get the Tx tstamp ready bitmap for block %u, err %d\n",
 			tx->block, err);
 
-		/* If we fail to read the Tx timestamp ready bitmap just
-		 * skip clearing the PHY timestamps.
+		/* Without the bitmap, any pending slot may hold a timestamp,
+		 * and clearing one which is not ready is not safe on every
+		 * device. Keep them all, as uncleared.
 		 */
-		tstamp_ready = 0;
 	}
 
 	/* Under tx->lock, so requests that saw the old state are included.
@@ -1340,21 +1349,28 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 
 	for_each_set_bit(idx, pending, tx->len) {
 		u8 phy_idx = idx + tx->offset;
+		bool uncleared = false;
 		struct sk_buff *skb;
 
-		/* In case this timestamp is ready, we need to clear it. */
-		if (!hw->reset_ongoing && (tstamp_ready & BIT_ULL(phy_idx)))
-			ice_clear_phy_tstamp(hw, tx->block, phy_idx);
+		/* In case this timestamp is ready, we need to clear it. The
+		 * clear is skipped during a device reset, and fails on E810
+		 * when an abandoned low latency command keeps the interface
+		 * busy.
+		 */
+		if (err)
+			uncleared = true;
+		else if (tstamp_ready & BIT_ULL(phy_idx))
+			uncleared = hw->reset_ongoing ||
+				    ice_clear_phy_tstamp(hw, tx->block, phy_idx);
 
 		spin_lock_irqsave(&tx->lock, flags);
-		if (!tx->in_use || !test_and_clear_bit(idx, tx->in_use)) {
+		if (!tx->in_use || !test_bit(idx, tx->in_use)) {
 			/* Completed or released since the snapshot */
 			spin_unlock_irqrestore(&tx->lock, flags);
 			continue;
 		}
 		skb = tx->tstamps[idx].skb;
 		tx->tstamps[idx].skb = NULL;
-		clear_bit(idx, tx->stale);
 
 		/* Count the number of Tx timestamps flushed. Under tx->lock, as
 		 * the same tracker can be flushed concurrently. A retained slot
@@ -1362,6 +1378,28 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 		 */
 		if (!tx->tstamps[idx].retained)
 			pf->ptp.tx_hwtstamp_flushed++;
+
+		if (uncleared) {
+			tx->tstamps[idx].retained = true;
+			tx->tstamps[idx].drain_tries = 0;
+			set_bit(idx, tx->stale);
+		} else {
+			/* Cache the value the active read path returns for a
+			 * cleared slot: the E810 low latency read which does
+			 * not wait for a completion interrupt forces the
+			 * valid bit, so it reads back as ICE_PTP_TS_VALID,
+			 * not as zero. The interrupt driven completion reads
+			 * the register raw, so the cleared slot reads back
+			 * as zero when both capabilities are reported.
+			 */
+			if (!tx->has_ready_bitmap)
+				tx->tstamps[idx].cached_tstamp =
+					hw->dev_caps.ts_dev_info.ts_ll_read &&
+					!hw->dev_caps.ts_dev_info.ts_ll_int_read ?
+					ICE_PTP_TS_VALID : 0;
+			clear_bit(idx, tx->in_use);
+			clear_bit(idx, tx->stale);
+		}
 		spin_unlock_irqrestore(&tx->lock, flags);
 
 		/* Free the SKB after we've cleared the bit */
@@ -1588,6 +1626,9 @@ ice_ptp_release_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
  * cleared slot reads back as: the E810 low latency read which does not wait
  * for a completion interrupt forces the valid bit.
  *
+ * A slot which could not be cleared is kept in use and retained, to be
+ * drained before a new request could mistake its leftover for its own.
+ *
  * Context: PTP is not READY, so no request is made on the tracker.
  */
 static void ice_ptp_clear_tx_tracker_tstamps(struct ice_pf *pf,
@@ -1600,9 +1641,25 @@ static void ice_ptp_clear_tx_tracker_tstamps(struct ice_pf *pf,
 	cleared = ts_info->ts_ll_read && !ts_info->ts_ll_int_read ?
 		  ICE_PTP_TS_VALID : 0;
 
-	for (idx = 0; idx < tx->len; idx++)
-		if (!ice_clear_phy_tstamp(&pf->hw, tx->block, tx->offset + idx))
+	for (idx = 0; idx < tx->len; idx++) {
+		if (!ice_clear_phy_tstamp(&pf->hw, tx->block,
+					  tx->offset + idx)) {
+			guard(spinlock_irqsave)(&tx->lock);
 			tx->tstamps[idx].cached_tstamp = cleared;
+			continue;
+		}
+
+		/* The PHY slot may still hold a timestamp which would
+		 * look new for a request on the fresh tracker. Keep the
+		 * slot in use and retained, so that the first pass once
+		 * PTP is READY reads and drops it, and quarantine takes
+		 * over if it cannot be drained.
+		 */
+		guard(spinlock_irqsave)(&tx->lock);
+		set_bit(idx, tx->in_use);
+		tx->tstamps[idx].retained = true;
+		tx->tstamps[idx].drain_tries = 0;
+	}
 }
 
 /**
