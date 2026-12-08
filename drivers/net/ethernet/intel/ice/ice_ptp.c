@@ -5050,6 +5050,14 @@ void ice_ptp_release(struct ice_pf *pf)
 	if (ptp->kworker)
 		kthread_cancel_delayed_work_sync(&ptp->work);
 
+	/* In ICE_PTP_TX_INTERRUPT_ALL mode, this PF services the trackers of
+	 * the other PFs on the clock. They refuse new requests now that it
+	 * is not READY, and nothing would complete the pending ones until
+	 * another clock owner is initialized, so release them.
+	 */
+	if (ptp->tx_interrupt_mode == ICE_PTP_TX_INTERRUPT_ALL)
+		ice_ptp_flush_serviced_tx_trackers(pf, false);
+
 	/* Wait for sibling timestamp and recovery handlers to drop port refs */
 	ice_ptp_cleanup_pf(pf);
 
