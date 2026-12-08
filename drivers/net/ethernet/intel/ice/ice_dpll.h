@@ -167,9 +167,11 @@ struct ice_dpll {
  *     adapter->ptp_lock
  *       -> adapter->cgu_r9_lock
  *
- *   PTP state path (reset preparation, init and rebuild):
+ *   PTP state path (reset preparation, init, rebuild and PHC time
+ *   changes):
  *
  *     pf->ptp.state_lock
+ *       -> PTP hardware semaphore path above
  *       -> adapter->cgu_r9_lock
  *
  *   - ice_ptp_port_phy_restart() takes pf->ptp.port.ps_lock and reaches

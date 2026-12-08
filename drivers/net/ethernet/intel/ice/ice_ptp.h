@@ -276,7 +276,11 @@ struct ice_ptp_pin_desc {
  * @clock: pointer to registered PTP clock device
  * @tstamp_config: hardware timestamping configuration
  * @tx_refclks: bitmaps table to store the information about TX reference clocks
- * @reset_time: kernel time after clock stop on reset
+ * @phc_sample_lock: protects @phc_sample_time and @phc_sample_mono_ns
+ * @phc_sample_time: latest PHC time sampled while the clock was running,
+ *                   used to restore the PHC after a reset
+ * @phc_sample_mono_ns: CLOCK_MONOTONIC time at which @phc_sample_time was
+ *                      sampled
  * @tx_hwtstamp_good: number of completed Tx timestamp requests
  * @tx_hwtstamp_skipped: number of Tx time stamp requests skipped
  * @tx_hwtstamp_timeouts: number of Tx skbs discarded with no time stamp
@@ -317,7 +321,9 @@ struct ice_ptp {
 	struct ptp_clock *clock;
 	struct kernel_hwtstamp_config tstamp_config;
 	unsigned long tx_refclks[ICE_E825_MAX_PHYS][ICE_REF_CLK_MAX];
-	u64 reset_time;
+	spinlock_t phc_sample_lock; /* protects the phc_sample_* fields */
+	u64 phc_sample_time;
+	u64 phc_sample_mono_ns;
 	u64 tx_hwtstamp_good;
 	u32 tx_hwtstamp_skipped;
 	u32 tx_hwtstamp_timeouts;

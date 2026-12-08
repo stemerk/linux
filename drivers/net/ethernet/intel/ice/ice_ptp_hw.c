@@ -4636,6 +4636,45 @@ static int ice_write_phy_reg_e810(struct ice_hw *hw, u32 addr, u32 val)
 	return 0;
 }
 
+/* The firmware completes a low latency Tx timestamp request well within this */
+#define ICE_PTP_LL_TS_REQ_WAIT_TIMEOUT	msecs_to_jiffies(100)
+
+/**
+ * ice_ptp_ll_wait_ts_req - Wait for a low latency Tx timestamp request
+ * @params: E810 PTP parameters
+ *
+ * Wait for ATQBAL_FLAGS_INTR_IN_PROGRESS to clear for a bounded time. The
+ * flag of a request dropped by a device reset is only cleared once the reset
+ * is handled, which takes the PTP state lock that ice_ptp_adjtime() and
+ * ice_ptp_settime64() hold.
+ *
+ * Context: must hold the atqbal_wq lock, which is dropped while waiting.
+ * Return: 0 once the flag is clear, -ETIMEDOUT or -ERESTARTSYS otherwise.
+ */
+static int ice_ptp_ll_wait_ts_req(struct ice_e810_params *params)
+{
+	unsigned long deadline = jiffies + ICE_PTP_LL_TS_REQ_WAIT_TIMEOUT;
+	long ret;
+
+	while (params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS) {
+		long left = (long)(deadline - jiffies);
+
+		if (left <= 0)
+			return -ETIMEDOUT;
+
+		spin_unlock_irq(&params->atqbal_wq.lock);
+		ret = wait_event_interruptible_timeout(params->atqbal_wq,
+						       !(READ_ONCE(params->atqbal_flags) &
+							 ATQBAL_FLAGS_INTR_IN_PROGRESS),
+						       left);
+		spin_lock_irq(&params->atqbal_wq.lock);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
 /**
  * ice_ptp_ll_proxy_check_idle - Check that the low latency interface is idle
  * @hw: pointer to the HW struct
@@ -4918,10 +4957,7 @@ static int ice_ptp_prep_phy_adj_ll_e810(struct ice_hw *hw, s32 adj)
 
 	spin_lock_irq(&params->atqbal_wq.lock);
 
-	/* Wait for any pending in-progress low latency interrupt */
-	err = wait_event_interruptible_locked_irq(params->atqbal_wq,
-						  !(params->atqbal_flags &
-						    ATQBAL_FLAGS_INTR_IN_PROGRESS));
+	err = ice_ptp_ll_wait_ts_req(params);
 	if (err) {
 		spin_unlock_irq(&params->atqbal_wq.lock);
 		return err;
@@ -5017,10 +5053,7 @@ static int ice_ptp_prep_phy_incval_ll_e810(struct ice_hw *hw, u64 incval)
 
 	spin_lock_irq(&params->atqbal_wq.lock);
 
-	/* Wait for any pending in-progress low latency interrupt */
-	err = wait_event_interruptible_locked_irq(params->atqbal_wq,
-						  !(params->atqbal_flags &
-						    ATQBAL_FLAGS_INTR_IN_PROGRESS));
+	err = ice_ptp_ll_wait_ts_req(params);
 	if (err) {
 		spin_unlock_irq(&params->atqbal_wq.lock);
 		return err;

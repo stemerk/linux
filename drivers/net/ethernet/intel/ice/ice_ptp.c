@@ -1766,6 +1766,31 @@ static int ice_ptp_init_tx(struct ice_pf *pf, struct ice_ptp_tx *tx, u8 port)
 }
 
 /**
+ * ice_ptp_src_tmr_running - Check that the source timer is running
+ * @pf: Board private structure
+ *
+ * Read the state through the control PF: the timesync space of a
+ * secondary NAC does not hold GLTSYN_ENA of the source timer.
+ *
+ * Return: false once a device reset has started, or the source timer has
+ * been stopped to prepare for one, see __ice_ptp_prepare_for_reset().
+ */
+static bool ice_ptp_src_tmr_running(struct ice_pf *pf)
+{
+	struct ice_pf *ctrl_pf;
+	struct ice_hw *hw;
+	u8 src_tmr;
+
+	guard(rcu)();
+	ctrl_pf = ice_get_ctrl_pf(pf);
+	hw = ctrl_pf ? &ctrl_pf->hw : &pf->hw;
+	src_tmr = ice_get_ptp_src_clock_index(hw);
+
+	return !READ_ONCE(hw->reset_ongoing) &&
+	       (rd32(hw, GLTSYN_ENA(src_tmr)) & GLTSYN_ENA_TSYN_ENA_M);
+}
+
+/**
  * ice_ptp_update_cached_phctime - Update the cached PHC time values
  * @pf: Board specific private structure
  *
@@ -1785,9 +1810,10 @@ static int ice_ptp_init_tx(struct ice_pf *pf, struct ice_ptp_tx *tx, u8 port)
  */
 static int ice_ptp_update_cached_phctime(struct ice_pf *pf)
 {
+	struct ptp_system_timestamp sts = { .clockid = CLOCK_MONOTONIC };
 	struct device *dev = ice_pf_to_dev(pf);
 	unsigned long update_before;
-	u64 systime;
+	u64 systime, mono_ns;
 	int err, i;
 
 	update_before = pf->ptp.cached_phc_jiffies + msecs_to_jiffies(2000);
@@ -1801,7 +1827,7 @@ static int ice_ptp_update_cached_phctime(struct ice_pf *pf)
 	}
 
 	/* Read the current PHC time */
-	err = ice_ptp_read_src_clk_reg(pf, NULL, &systime);
+	err = ice_ptp_read_src_clk_reg(pf, &sts, &systime);
 	if (err) {
 		/* The source clock is gone, so the cache can no longer be
 		 * refreshed. Publish zero instead of leaving the last good
@@ -1811,12 +1837,27 @@ static int ice_ptp_update_cached_phctime(struct ice_pf *pf)
 		 * "no timestamp".
 		 */
 		systime = 0;
-		WRITE_ONCE(pf->ptp.cached_phc_time, 0);
 	} else {
-		/* Update the cached PHC time stored in the PF structure */
-		WRITE_ONCE(pf->ptp.cached_phc_time, systime);
-		WRITE_ONCE(pf->ptp.cached_phc_jiffies, jiffies);
+		/* Record the sample the rebuild restores the PHC from. The
+		 * periodic work and a PHC time change can both get here, so
+		 * keep the sample taken last, which reflects the change. Skip
+		 * it once a reset has started, or another PF has stopped the
+		 * shared source timer to prepare for one, as the clock does
+		 * not run any more.
+		 */
+		mono_ns = ktime_to_ns(sts.post_sts.systime);
+		scoped_guard(spinlock, &pf->ptp.phc_sample_lock) {
+			if (ice_ptp_src_tmr_running(pf) &&
+			    mono_ns > pf->ptp.phc_sample_mono_ns) {
+				pf->ptp.phc_sample_time = systime;
+				pf->ptp.phc_sample_mono_ns = mono_ns;
+			}
+		}
 	}
+
+	/* Update the cached PHC time stored in the PF structure */
+	WRITE_ONCE(pf->ptp.cached_phc_time, systime);
+	WRITE_ONCE(pf->ptp.cached_phc_jiffies, jiffies);
 
 	if (test_and_set_bit(ICE_CFG_BUSY, pf->state))
 		return -EAGAIN;
@@ -2890,7 +2931,7 @@ ice_ptp_gettimex64(struct ptp_clock_info *info, struct timespec64 *ts,
 }
 
 /**
- * ice_ptp_settime64 - Set the time of the clock
+ * __ice_ptp_settime64 - Set the time of the clock without checking the state
  * @info: the driver's PTP info structure
  * @ts: timespec64 structure that holds the new time value
  *
@@ -2898,7 +2939,7 @@ ice_ptp_gettimex64(struct ptp_clock_info *info, struct timespec64 *ts,
  * to ns happens in the write function.
  */
 static int
-ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
+__ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
 	struct timespec64 ts64 = *ts;
@@ -2956,15 +2997,15 @@ static int ice_ptp_adjtime_nonatomic(struct ptp_clock_info *info, s64 delta)
 		return ret;
 	now = timespec64_add(now, then);
 
-	return ice_ptp_settime64(info, (const struct timespec64 *)&now);
+	return __ice_ptp_settime64(info, (const struct timespec64 *)&now);
 }
 
 /**
- * ice_ptp_adjtime - Adjust the time of the clock by the indicated delta
+ * __ice_ptp_adjtime - Adjust the time of the clock by the indicated delta
  * @info: the driver's PTP info structure
  * @delta: Offset in nanoseconds to adjust the time by
  */
-static int ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
+static int __ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
 	struct ice_hw *hw = &pf->hw;
@@ -3002,6 +3043,55 @@ static int ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	ice_ptp_reset_cached_phctime(pf);
 
 	return 0;
+}
+
+/**
+ * ice_ptp_settime64 - Set the time of the clock
+ * @info: the driver's PTP info structure
+ * @ts: timespec64 structure that holds the new time value
+ *
+ * Refuse to change the time unless PTP is READY. During a reset, the source
+ * timer is stopped, and the PHC is restored from a sample of the running
+ * clock, see ice_ptp_rebuild_owner(). A sample of the stopped clock taken
+ * after a time change would break that. Hold the state lock, which reset
+ * preparation holds while it stops the timer.
+ *
+ * Context: Acquires pf->ptp.state_lock.
+ * Return: 0 on success, -EBUSY if PTP is not READY, other negative error code
+ * otherwise.
+ */
+static int
+ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
+{
+	struct ice_pf *pf = ptp_info_to_pf(info);
+
+	guard(mutex)(&pf->ptp.state_lock);
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
+		return -EBUSY;
+
+	return __ice_ptp_settime64(info, ts);
+}
+
+/**
+ * ice_ptp_adjtime - Adjust the time of the clock by the indicated delta
+ * @info: the driver's PTP info structure
+ * @delta: Offset in nanoseconds to adjust the time by
+ *
+ * Refuse to change the time unless PTP is READY, see ice_ptp_settime64().
+ *
+ * Context: Acquires pf->ptp.state_lock.
+ * Return: 0 on success, -EBUSY if PTP is not READY, other negative error code
+ * otherwise.
+ */
+static int ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
+{
+	struct ice_pf *pf = ptp_info_to_pf(info);
+
+	guard(mutex)(&pf->ptp.state_lock);
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
+		return -EBUSY;
+
+	return __ice_ptp_adjtime(info, delta);
 }
 
 /**
@@ -4162,9 +4252,6 @@ static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
 
 	/* Disable source clock */
 	wr32(&pf->hw, GLTSYN_ENA(src_tmr), (u32)~GLTSYN_ENA_TSYN_ENA_M);
-
-	/* Acquire PHC and system timer to restore after reset */
-	ptp->reset_time = ktime_get_real_ns();
 }
 
 /**
@@ -4235,7 +4322,7 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	struct ice_ptp *ptp = &pf->ptp;
 	struct ice_hw *hw = &pf->hw;
 	struct timespec64 ts;
-	u64 time_diff;
+	u64 phc_time, mono_ns;
 	int err;
 
 	err = ice_ptp_init_phc(hw);
@@ -4256,16 +4343,19 @@ static int ice_ptp_rebuild_owner(struct ice_pf *pf)
 	if (err)
 		goto err_unlock;
 
-	/* Write the initial Time value to PHY and LAN using the cached PHC
-	 * time before the reset and time difference between stopping and
-	 * starting the clock.
+	/* Write the initial Time value to PHY and LAN using the latest PHC
+	 * time sampled while the clock was running, and the time elapsed
+	 * since then, as if the clock had kept running.
 	 */
-	if (ptp->cached_phc_time) {
-		time_diff = ktime_get_real_ns() - ptp->reset_time;
-		ts = ns_to_timespec64(ptp->cached_phc_time + time_diff);
-	} else {
-		ts = ktime_to_timespec64(ktime_get_real());
+	scoped_guard(spinlock, &ptp->phc_sample_lock) {
+		phc_time = ptp->phc_sample_time;
+		mono_ns = ptp->phc_sample_mono_ns;
 	}
+	if (phc_time)
+		ts = ns_to_timespec64(phc_time + ktime_get_ns() - mono_ns);
+	else
+		ts = ktime_to_timespec64(ktime_get_real());
+
 	err = ice_ptp_write_init(pf, &ts);
 	if (err)
 		goto err_unlock;
@@ -4773,9 +4863,14 @@ void ice_ptp_init(struct ice_pf *pf)
 	WRITE_ONCE(ptp->state, ICE_PTP_INITIALIZING);
 
 	/* struct ice_pf survives a devlink reload. Do not report a failure
-	 * recorded by the previous instance.
+	 * recorded by the previous instance, nor restore the PHC from its
+	 * sample.
 	 */
 	WRITE_ONCE(ptp->perout_disable_failed, false);
+	scoped_guard(spinlock, &ptp->phc_sample_lock) {
+		ptp->phc_sample_time = 0;
+		ptp->phc_sample_mono_ns = 0;
+	}
 
 	if (hw->lane_num < 0) {
 		err = hw->lane_num;
@@ -4892,9 +4987,10 @@ err_after_unlock:
 	goto err_print;
 
 err_release_clock:
-	/* Drop the state lock before ptp_clock_unregister(), which waits
-	 * for PHC operations in progress. ice_ptp_rebuild() and reset
-	 * preparation then find PTP UNINIT.
+	/* ice_ptp_settime64() and ice_ptp_adjtime() take the state lock with
+	 * the clock held by the PTP core, and ptp_clock_unregister() waits
+	 * for them, so drop the lock first. They then find PTP UNINIT, and so
+	 * do ice_ptp_rebuild() and reset preparation.
 	 */
 	WRITE_ONCE(ptp->state, ICE_PTP_UNINIT);
 	mutex_unlock(&ptp->state_lock);

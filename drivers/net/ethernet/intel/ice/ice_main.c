@@ -5189,6 +5189,7 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	 * takes it, in every configuration.
 	 */
 	spin_lock_init(&pf->ptp.port.tx.lock);
+	spin_lock_init(&pf->ptp.phc_sample_lock);
 	err = devm_mutex_init(dev, &pf->ptp.state_lock);
 	if (err)
 		return err;
