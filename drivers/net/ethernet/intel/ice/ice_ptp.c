@@ -1597,6 +1597,46 @@ ice_ptp_mark_tx_tracker_stale(struct ice_ptp_tx *tx)
 }
 
 /**
+ * ice_ptp_mark_all_tx_tracker_stale - Mark the Tx timestamps of all ports stale
+ * @pf: Board private structure of the clock owner
+ *
+ * Called by the clock owner when the time of the clock is adjusted. The Tx
+ * timestamps of each port are extended against the PHC time cached by the PF
+ * owning the port, whichever PF processes them, and a timestamp captured
+ * before the adjustment cannot be extended correctly after it. Mark the
+ * outstanding Tx timestamps of every port on the clock stale, and have the
+ * other PFs refresh their cached PHC time right away rather than on the next
+ * run of their periodic work. The reference held on a port keeps the kworker
+ * of its PF alive, as ice_ptp_release() waits for it before destroying the
+ * kworker.
+ */
+static void ice_ptp_mark_all_tx_tracker_stale(struct ice_pf *pf)
+{
+	struct ice_port_list *ports = &pf->adapter->ports;
+	struct ice_ptp_port *port;
+	int srcu_idx;
+
+	srcu_idx = srcu_read_lock(&ports->srcu);
+	list_for_each_entry_srcu(port, &ports->list, list_node,
+				 srcu_read_lock_held(&ports->srcu)) {
+		struct ice_pf *peer;
+
+		if (!kref_get_unless_zero(&port->ref))
+			continue;
+
+		ice_ptp_mark_tx_tracker_stale(&port->tx);
+
+		peer = ptp_port_to_pf(port);
+		if (peer != pf && READ_ONCE(peer->ptp.state) == ICE_PTP_READY)
+			kthread_mod_delayed_work(peer->ptp.kworker,
+						 &peer->ptp.work, 0);
+
+		kref_put(&port->ref, ice_ptp_release_port_srcu);
+	}
+	srcu_read_unlock(&ports->srcu, srcu_idx);
+}
+
+/**
  * ice_ptp_flush_port_tx_tracker - Flush the Tx tracker of a port on the clock
  * @port: the port, which may belong to another PF
  *
@@ -2037,12 +2077,8 @@ static int ice_ptp_update_cached_phctime(struct ice_pf *pf)
  *
  * This function must be called when the cached PHC time is no longer valid,
  * such as after a time adjustment. It marks any currently outstanding Tx
- * timestamps as stale and updates the cached PHC time for both the PF and Rx
- * rings.
- *
- * If updating the PHC time cannot be done immediately, a warning message is
- * logged and the work item is scheduled immediately to minimize the window
- * with a wrong cached timestamp.
+ * timestamps of all ports on the clock as stale, updates the cached PHC
+ * time, and has the other PFs on the clock update theirs.
  */
 static void ice_ptp_reset_cached_phctime(struct ice_pf *pf)
 {
@@ -2075,7 +2111,7 @@ static void ice_ptp_reset_cached_phctime(struct ice_pf *pf)
 	 * to us extending them with the wrong cached value resulting in
 	 * incorrect timestamp values.
 	 */
-	ice_ptp_mark_tx_tracker_stale(&pf->ptp.port.tx);
+	ice_ptp_mark_all_tx_tracker_stale(pf);
 }
 
 /**
