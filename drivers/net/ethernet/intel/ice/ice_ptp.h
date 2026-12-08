@@ -259,6 +259,12 @@ struct ice_ptp_pin_desc {
  * @pin_desc: structure defining pins
  * @ice_pin_desc: internal structure describing pin relations
  * @perout_rqs: cached periodic output requests
+ * @ll_proxy_stuck_runs: periodic work runs in a row which found a command
+ *                       nobody waits for executing in the low latency
+ *                       interface
+ * @ll_proxy_reset_requested: a PF reset was requested for a stuck low latency
+ *                            interface, and EXEC has not been seen clear since
+ *	reset, which the rebuild is expected to recover from
  * @extts_rqs: cached external timestamp requests
  * @info: structure defining PTP hardware capabilities
  * @clock: pointer to registered PTP clock device
@@ -296,6 +302,8 @@ struct ice_ptp {
 	struct ptp_pin_desc pin_desc[ICE_N_PINS_MAX];
 	const struct ice_ptp_pin_desc *ice_pin_desc;
 	struct ptp_perout_request perout_rqs[GLTSYN_TGT_H_IDX_MAX];
+	u8 ll_proxy_stuck_runs;
+	bool ll_proxy_reset_requested;
 	struct ptp_extts_request extts_rqs[GLTSYN_EVNT_H_IDX_MAX];
 	struct ptp_clock_info info;
 	struct ptp_clock *clock;

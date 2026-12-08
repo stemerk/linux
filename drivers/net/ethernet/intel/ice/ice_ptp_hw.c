@@ -4971,9 +4971,9 @@ static int ice_ptp_prep_phy_adj_e810(struct ice_hw *hw, s32 adj)
 
 	if (hw->dev_caps.ts_dev_info.ll_phy_tmr_update) {
 		err = ice_ptp_prep_phy_adj_ll_e810(hw, adj);
-		if (err != -ETIMEDOUT)
+		if (err != -ETIMEDOUT && err != -EBUSY)
 			return err;
-		ice_debug(hw, ICE_DBG_PTP, "LL adj timed out, falling back to SBQ\n");
+		ice_debug(hw, ICE_DBG_PTP, "LL adj timed out or stuck, falling back to SBQ\n");
 	}
 
 	tmr_idx = hw->func_caps.ts_func_info.tmr_index_owned;
@@ -5068,9 +5068,9 @@ static int ice_ptp_prep_phy_incval_e810(struct ice_hw *hw, u64 incval)
 
 	if (hw->dev_caps.ts_dev_info.ll_phy_tmr_update) {
 		err = ice_ptp_prep_phy_incval_ll_e810(hw, incval);
-		if (err != -ETIMEDOUT)
+		if (err != -ETIMEDOUT && err != -EBUSY)
 			return err;
-		ice_debug(hw, ICE_DBG_PTP, "LL incval timed out, falling back to SBQ\n");
+		ice_debug(hw, ICE_DBG_PTP, "LL incval timed out or stuck, falling back to SBQ\n");
 	}
 
 	tmr_idx = hw->func_caps.ts_func_info.tmr_index_owned;

@@ -624,7 +624,8 @@ out_unlock:
  * checks that REG_LL_PROXY_H_EXEC is clear before it writes a new command,
  * and fails instead of overwriting the request if it is not. If the firmware
  * never finishes the request, the interface stays unusable until a device
- * reset reinitializes the register, but the driver no longer waits for it
+ * reset reinitializes the register, which the periodic work requests, see
+ * ice_ptp_check_ll_proxy_stuck(), but the driver no longer waits for it
  * without a bound.
  *
  * Context: must hold the atqbal_wq lock.
@@ -706,6 +707,52 @@ static void ice_ptp_abort_ll_ts_req(struct ice_pf *pf)
  */
 #define ICE_PTP_LL_TS_REQ_TIMEOUT	msecs_to_jiffies(100)
 
+/* Periodic work runs which find the low latency interface stuck before a PF
+ * reset is requested, see ice_ptp_check_ll_proxy_stuck().
+ */
+#define ICE_PTP_LL_PROXY_STUCK_RUNS	2
+
+/**
+ * ice_ptp_check_ll_proxy_stuck - Request a PF reset if the LL interface hangs
+ * @pf: Board private structure
+ * @exec: REG_LL_PROXY_H_EXEC was seen set
+ * @in_progress: ATQBAL_FLAGS_INTR_IN_PROGRESS was seen set
+ *
+ * Every user of the low latency interface holds the atqbal_wq lock across
+ * its command, or sets ATQBAL_FLAGS_INTR_IN_PROGRESS. A command seen
+ * executing under the lock without the flag has been abandoned, or has
+ * timed out, and nothing waits for it any more. If the firmware never
+ * finishes it, every later user fails with -EBUSY, see
+ * ice_ptp_ll_proxy_check_idle(). Request a PF reset once such a command is
+ * seen on ICE_PTP_LL_PROXY_STUCK_RUNS runs in a row of the periodic work. Do
+ * not request another one until EXEC is seen clear again, so that a reset
+ * which does not clear the register does not lead to a loop of resets.
+ *
+ * Context: called from the periodic work only.
+ */
+static void ice_ptp_check_ll_proxy_stuck(struct ice_pf *pf, bool exec,
+					 bool in_progress)
+{
+	struct ice_ptp *ptp = &pf->ptp;
+
+	if (!exec) {
+		ptp->ll_proxy_stuck_runs = 0;
+		ptp->ll_proxy_reset_requested = false;
+		return;
+	}
+
+	if (in_progress || ptp->ll_proxy_reset_requested ||
+	    ++ptp->ll_proxy_stuck_runs < ICE_PTP_LL_PROXY_STUCK_RUNS)
+		return;
+
+	if (ice_schedule_reset(pf, ICE_RESET_PFR))
+		return;
+
+	ptp->ll_proxy_reset_requested = true;
+	dev_warn(ice_pf_to_dev(pf),
+		 "Low latency timestamp interface not responding, requesting a PF reset\n");
+}
+
 /* How long the completion interrupt waits for EXEC to clear, in hard IRQ */
 #define ICE_PTP_LL_TS_IRQ_POLL_US	20
 
@@ -732,7 +779,7 @@ static void ice_ptp_kick_ll_tx_tstamp(struct ice_pf *pf)
 	struct ice_e810_params *params = &pf->hw.ptp.phy.e810;
 	struct ice_ptp_tx *tx = &pf->ptp.port.tx;
 	unsigned long flags;
-	bool in_progress, executing;
+	bool in_progress, executing, exec;
 
 	if (pf->hw.mac_type != ICE_MAC_E810 ||
 	    !pf->hw.dev_caps.ts_dev_info.ts_ll_int_read ||
@@ -760,8 +807,8 @@ static void ice_ptp_kick_ll_tx_tstamp(struct ice_pf *pf)
 
 	spin_lock_irqsave(&params->atqbal_wq.lock, flags);
 	in_progress = params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS;
-	executing = in_progress &&
-		    (rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC);
+	exec = rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC;
+	executing = in_progress && exec;
 	if (executing && time_is_before_jiffies(tx->ll_ts_req_start +
 						ICE_PTP_LL_TS_REQ_TIMEOUT)) {
 		/* The firmware never finished the request. Abandon it, and
@@ -773,6 +820,8 @@ static void ice_ptp_kick_ll_tx_tstamp(struct ice_pf *pf)
 		return;
 	}
 	spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+
+	ice_ptp_check_ll_proxy_stuck(pf, exec, in_progress);
 
 	if (in_progress && !executing) {
 		/* The firmware finished, but the completion interrupt was
@@ -3788,6 +3837,27 @@ static void ice_ptp_periodic_work(struct kthread_work *work)
 	err = ice_ptp_update_cached_phctime(pf);
 
 	ice_ptp_maybe_trigger_tx_interrupt(pf);
+
+	/* A hung low latency interface has no completion chain to notice it
+	 * on an E810 which reads through the low latency interface without
+	 * the completion interrupt. Check it once per cycle, so that the
+	 * PF reset is requested after ICE_PTP_LL_PROXY_STUCK_RUNS cycles.
+	 */
+	if (pf->hw.mac_type == ICE_MAC_E810 &&
+	    pf->hw.dev_caps.ts_dev_info.ts_ll_read &&
+	    !pf->hw.dev_caps.ts_dev_info.ts_ll_int_read &&
+	    !READ_ONCE(pf->hw.reset_ongoing)) {
+		struct ice_e810_params *params = &pf->hw.ptp.phy.e810;
+		unsigned long flags;
+		bool in_progress, exec;
+
+		spin_lock_irqsave(&params->atqbal_wq.lock, flags);
+		in_progress = params->atqbal_flags & ATQBAL_FLAGS_INTR_IN_PROGRESS;
+		exec = rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC;
+		spin_unlock_irqrestore(&params->atqbal_wq.lock, flags);
+
+		ice_ptp_check_ll_proxy_stuck(pf, exec, in_progress);
+	}
 
 	/* Run twice a second, or retry soon if another thread was busy
 	 * updating the Rx rings. Other errors, such as a missing control PF,
