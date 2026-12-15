@@ -4467,54 +4467,68 @@ err_exit:
  */
 void ice_ptp_release(struct ice_pf *pf)
 {
-	if (pf->ptp.state == ICE_PTP_UNINIT)
+	struct ice_ptp *ptp = &pf->ptp;
+	enum ice_ptp_state state = READ_ONCE(ptp->state);
+	bool was_ready = state == ICE_PTP_READY;
+
+	if (state == ICE_PTP_UNINIT)
 		return;
 
-	if (pf->ptp.state != ICE_PTP_READY) {
-		mutex_destroy(&pf->ptp.port.ps_lock);
-		ice_ptp_cleanup_pf(pf);
-		ice_ptp_cleanup_adapter(pf);
-		/* Unregister only once no sibling PF can reach pf->ptp.clock
-		 * through adapter->ctrl_pf any more.
-		 */
-		if (pf->ptp.clock) {
-			ptp_clock_unregister(pf->ptp.clock);
-			WRITE_ONCE(pf->ptp.clock, NULL);
-		}
+	WRITE_ONCE(ptp->state, ICE_PTP_UNINIT);
 
-		return;
-	}
-
-	WRITE_ONCE(pf->ptp.state, ICE_PTP_UNINIT);
-
-	/* Disable timestamping for both Tx and Rx */
+	/* Disable timestamping for both Tx and Rx before stopping the periodic
+	 * work, which keeps the cached PHC time used to extend Rx timestamps
+	 * up to date.
+	 */
 	ice_ptp_disable_timestamp_mode(pf);
 
+	if (ptp->kworker)
+		kthread_cancel_delayed_work_sync(&ptp->work);
+
+	/* Wait for sibling timestamp and recovery handlers to drop port refs */
 	ice_ptp_cleanup_pf(pf);
 
-	ice_ptp_cleanup_adapter(pf);
+	/* The clock owner can queue the offset work through
+	 * ice_ptp_restart_all_phy() until the port is unlinked above, and the
+	 * work re-arms itself. Cancel it here for the non-READY path, which
+	 * does not stop the PHY; the READY path cancels it again in
+	 * ice_ptp_port_phy_stop().
+	 */
+	if (ptp->kworker && pf->hw.mac_type == ICE_MAC_GENERIC)
+		kthread_cancel_delayed_work_sync(&ptp->port.ov_work);
 
-	ice_ptp_release_tx_tracker(pf, &pf->ptp.port.tx);
+	if (was_ready) {
+		ice_ptp_port_phy_stop(&ptp->port);
 
-	ice_ptp_disable_all_extts(pf);
-
-	kthread_cancel_delayed_work_sync(&pf->ptp.work);
-
-	ice_ptp_port_phy_stop(&pf->ptp.port);
-	mutex_destroy(&pf->ptp.port.ps_lock);
-	if (pf->ptp.kworker) {
-		kthread_destroy_worker(pf->ptp.kworker);
-		pf->ptp.kworker = NULL;
+		ice_ptp_disable_all_extts(pf);
 	}
 
-	if (!pf->ptp.clock)
+	mutex_destroy(&ptp->port.ps_lock);
+
+	/* This also synchronizes the miscellaneous and low latency timestamp
+	 * interrupts, so that no timestamp processing runs against the tracker
+	 * being freed, and abandons a low latency request in flight, so that
+	 * the flush does not wait for it forever.
+	 */
+	ice_ptp_release_tx_tracker(pf, &ptp->port.tx);
+
+	if (ptp->kworker) {
+		kthread_destroy_worker(ptp->kworker);
+		ptp->kworker = NULL;
+	}
+
+	/* Unregister only once no sibling PF can reach ptp->clock through
+	 * adapter->ctrl_pf any more.
+	 */
+	ice_ptp_cleanup_adapter(pf);
+	if (!ptp->clock)
 		return;
 
-	/* Disable periodic outputs */
-	ice_ptp_disable_all_perout(pf);
+	if (was_ready)
+		ice_ptp_disable_all_perout(pf);
 
-	ptp_clock_unregister(pf->ptp.clock);
-	WRITE_ONCE(pf->ptp.clock, NULL);
+	ptp_clock_unregister(ptp->clock);
+	WRITE_ONCE(ptp->clock, NULL);
 
 	dev_info(ice_pf_to_dev(pf), "Removed PTP clock\n");
 }
