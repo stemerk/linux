@@ -3133,6 +3133,7 @@ static int ice_ptp_adjfine(struct ptp_clock_info *info, long scaled_ppm)
 
 	incval = adjust_by_scaled_ppm(ice_base_incval(pf), scaled_ppm);
 	err = ice_ptp_write_incval_locked(hw, incval);
+	ice_trace(ptp_clk_adjfine, pf, scaled_ppm, incval, err);
 	if (err) {
 		dev_err(ice_pf_to_dev(pf), "PTP failed to set incval, err %d\n",
 			err);
@@ -3728,7 +3729,9 @@ static int __ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	 */
 	if (delta > S32_MAX || delta < S32_MIN) {
 		dev_dbg(dev, "delta = %lld, adjtime non-atomic\n", delta);
-		return ice_ptp_adjtime_nonatomic(info, delta);
+		err = ice_ptp_adjtime_nonatomic(info, delta);
+		ice_trace(ptp_clk_adjtime, pf, delta, err);
+		return err;
 	}
 
 	mutex_lock(ice_hw_to_ptp_lock(hw));
@@ -3743,6 +3746,7 @@ static int __ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 
 	mutex_unlock(ice_hw_to_ptp_lock(hw));
 
+	ice_trace(ptp_clk_adjtime, pf, delta, err);
 	if (err) {
 		dev_err(dev, "PTP failed to adjust time, err %d\n", err);
 		return err;
@@ -3796,8 +3800,10 @@ static int ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	struct ice_pf *pf = ptp_info_to_pf(info);
 
 	guard(mutex)(&pf->ptp.state_lock);
-	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY)
+	if (READ_ONCE(pf->ptp.state) != ICE_PTP_READY) {
+		ice_trace(ptp_clk_adjtime, pf, delta, -EBUSY);
 		return -EBUSY;
+	}
 
 	return __ice_ptp_adjtime(info, delta);
 }

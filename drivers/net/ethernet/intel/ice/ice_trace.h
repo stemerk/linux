@@ -543,6 +543,44 @@ TRACE_EVENT(ice_ptp_tx_memory,
 		      __entry->err)
 );
 
+TRACE_EVENT(ice_ptp_clk_adjfine,
+	    TP_PROTO(struct ice_pf *pf, long scaled_ppm, u64 incval,
+		     int err),
+
+	    TP_ARGS(pf, scaled_ppm, incval, err),
+
+	    TP_STRUCT__entry(__field(void *, pf)
+			     __field(long, scaled_ppm)
+			     __field(u64, incval)
+			     __field(int, err)),
+
+	    TP_fast_assign(__entry->pf = pf;
+			   __entry->scaled_ppm = scaled_ppm;
+			   __entry->incval = incval;
+			   __entry->err = err;),
+
+	    TP_printk("pf=%p scaled_ppm=%ld incval=0x%010llx err=%d",
+		      __entry->pf, __entry->scaled_ppm, __entry->incval,
+		      __entry->err)
+);
+
+TRACE_EVENT(ice_ptp_clk_adjtime,
+	    TP_PROTO(struct ice_pf *pf, s64 delta, int err),
+
+	    TP_ARGS(pf, delta, err),
+
+	    TP_STRUCT__entry(__field(void *, pf)
+			     __field(s64, delta)
+			     __field(int, err)),
+
+	    TP_fast_assign(__entry->pf = pf;
+			   __entry->delta = delta;
+			   __entry->err = err;),
+
+	    TP_printk("pf=%p delta=%lld err=%d",
+		      __entry->pf, __entry->delta, __entry->err)
+);
+
 DECLARE_EVENT_CLASS(ice_esw_br_fdb_template,
 		    TP_PROTO(struct ice_esw_br_fdb_entry *fdb),
 		    TP_ARGS(fdb),
