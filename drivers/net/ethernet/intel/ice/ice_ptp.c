@@ -1528,6 +1528,35 @@ ice_ptp_release_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 }
 
 /**
+ * ice_ptp_clear_tx_tracker_tstamps - Clear the timestamps of a new tracker
+ * @pf: Board private structure
+ * @tx: the Tx tracker, just allocated
+ *
+ * Without a Tx timestamp ready bitmap, a timestamp is told new by differing
+ * from the value cached for its slot, which a new tracker sets to 0. A
+ * timestamp left in the PHY by a dropped request, for instance over a reset,
+ * would then be taken for a new one. Clear every slot, and cache the value a
+ * cleared slot reads back as: the E810 low latency read which does not wait
+ * for a completion interrupt forces the valid bit.
+ *
+ * Context: PTP is not READY, so no request is made on the tracker.
+ */
+static void ice_ptp_clear_tx_tracker_tstamps(struct ice_pf *pf,
+					     struct ice_ptp_tx *tx)
+{
+	struct ice_ts_dev_info *ts_info = &pf->hw.dev_caps.ts_dev_info;
+	u64 cleared;
+	u8 idx;
+
+	cleared = ts_info->ts_ll_read && !ts_info->ts_ll_int_read ?
+		  ICE_PTP_TS_VALID : 0;
+
+	for (idx = 0; idx < tx->len; idx++)
+		if (!ice_clear_phy_tstamp(&pf->hw, tx->block, tx->offset + idx))
+			tx->tstamps[idx].cached_tstamp = cleared;
+}
+
+/**
  * ice_ptp_init_tx_e82x - Initialize tracking for Tx timestamps
  * @pf: Board private structure
  * @tx: the Tx tracking structure to initialize
@@ -1543,10 +1572,15 @@ ice_ptp_release_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 static int ice_ptp_init_tx_e82x(struct ice_pf *pf, struct ice_ptp_tx *tx,
 				u8 port)
 {
-	tx->block = ICE_GET_QUAD_NUM(port);
-	tx->offset = (port % ICE_PORTS_PER_QUAD) * INDEX_PER_PORT_E82X;
-	tx->len = INDEX_PER_PORT_E82X;
-	tx->has_ready_bitmap = 1;
+	/* The clock owner may update tx->disabled, which shares a byte with
+	 * the flags, of a tracker reallocated on rebuild.
+	 */
+	scoped_guard(spinlock_irqsave, &tx->lock) {
+		tx->block = ICE_GET_QUAD_NUM(port);
+		tx->offset = (port % ICE_PORTS_PER_QUAD) * INDEX_PER_PORT_E82X;
+		tx->len = INDEX_PER_PORT_E82X;
+		tx->has_ready_bitmap = 1;
+	}
 
 	return ice_ptp_alloc_tx_tracker(tx);
 }
@@ -1564,17 +1598,28 @@ static int ice_ptp_init_tx_e82x(struct ice_pf *pf, struct ice_ptp_tx *tx,
  */
 static int ice_ptp_init_tx(struct ice_pf *pf, struct ice_ptp_tx *tx, u8 port)
 {
-	tx->block = port;
-	tx->offset = 0;
-	tx->len = INDEX_PER_PORT;
+	int err;
 
-	/* The E810 PHY does not provide a timestamp ready bitmap. Instead,
-	 * verify new timestamps against cached copy of the last read
-	 * timestamp.
-	 */
-	tx->has_ready_bitmap = pf->hw.mac_type != ICE_MAC_E810;
+	/* See ice_ptp_init_tx_e82x() */
+	scoped_guard(spinlock_irqsave, &tx->lock) {
+		tx->block = port;
+		tx->offset = 0;
+		tx->len = INDEX_PER_PORT;
 
-	return ice_ptp_alloc_tx_tracker(tx);
+		/* The E810 PHY does not provide a timestamp ready bitmap.
+		 * Instead, verify new timestamps against cached copy of the
+		 * last read timestamp.
+		 */
+		tx->has_ready_bitmap = pf->hw.mac_type != ICE_MAC_E810;
+	}
+
+	err = ice_ptp_alloc_tx_tracker(tx);
+	if (err || tx->has_ready_bitmap)
+		return err;
+
+	ice_ptp_clear_tx_tracker_tstamps(pf, tx);
+
+	return 0;
 }
 
 /**
@@ -3959,6 +4004,24 @@ void ice_ptp_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 
 	/* The reset is complete, any low latency request in flight is lost */
 	ice_ptp_abort_ll_ts_req(pf);
+
+	/* The preparation released the Tx tracker of this PF for any reset
+	 * other than a PF reset and nothing allocated it again, so Tx
+	 * timestamps would silently stay broken after the rebuild
+	 * completed. Allocate it now that the hardware is back, before the
+	 * clock owner reprograms the timestamp state and services the
+	 * trackers.
+	 */
+	if (!pf->ptp.port.tx.init) {
+		if (pf->hw.mac_type == ICE_MAC_GENERIC)
+			err = ice_ptp_init_tx_e82x(pf, &pf->ptp.port.tx,
+						   ptp->port.port_num);
+		else
+			err = ice_ptp_init_tx(pf, &pf->ptp.port.tx,
+					      ptp->port.port_num);
+		if (err)
+			goto err;
+	}
 
 	if (ice_pf_src_tmr_owned(pf) && reset_type != ICE_RESET_PFR) {
 		err = ice_ptp_rebuild_owner(pf);
