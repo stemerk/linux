@@ -2,6 +2,7 @@
 /* Copyright (C) 2021, Intel Corporation. */
 
 #include <linux/rculist.h>
+#include <linux/bitmap.h>
 #include <linux/srcu.h>
 #include <linux/rcupdate.h>
 #include <linux/wait_bit.h>
@@ -103,6 +104,16 @@ static int ice_ptp_find_pin_idx(struct ice_pf *pf, enum ptp_pin_function func,
 	}
 
 	return -1;
+}
+
+static struct net_device *ice_ptp_tx_netdev(struct ice_ptp_tx *tx)
+{
+	struct ice_pf *pf = ptp_port_to_pf(container_of(tx,
+							struct ice_ptp_port,
+							tx));
+	struct ice_vsi *vsi = ice_get_main_vsi(pf);
+
+	return vsi ? vsi->netdev : NULL;
 }
 
 /**
@@ -654,7 +665,8 @@ void ice_ptp_req_next_tx_single_tstamp(struct ice_ptp_tx *tx)
 	    (rd32(&pf->hw, REG_LL_PROXY_H) & REG_LL_PROXY_H_EXEC))
 		goto out_unlock;
 
-	ice_trace(tx_tstamp_fw_req, tx->tstamps[idx].skb, idx);
+	ice_trace(tx_tstamp_fw_req, ice_ptp_tx_netdev(tx),
+		    tx->tstamps[idx].skb, idx, tx->tstamps[idx].claim);
 
 	params->atqbal_flags |= ATQBAL_FLAGS_INTR_IN_PROGRESS;
 
@@ -982,7 +994,8 @@ bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 		return false;
 	}
 
-	ice_trace(tx_tstamp_fw_done, tx->tstamps[idx].skb, idx);
+	ice_trace(tx_tstamp_fw_done, ice_ptp_tx_netdev(tx),
+		      tx->tstamps[idx].skb, idx, tx->tstamps[idx].claim);
 
 	/* Read the low 32 bit value only once EXEC is seen clear, so that both
 	 * halves belong to the same request.
@@ -1049,12 +1062,15 @@ bool ice_ptp_complete_tx_single_tstamp(struct ice_ptp_tx *tx)
 	tstamp = ice_ptp_extend_40b_ts(pf, raw_tstamp);
 	if (tstamp) {
 		shhwtstamps.hwtstamp = ns_to_ktime(tstamp);
-		ice_trace(tx_tstamp_complete, skb, idx);
+		ice_trace(tx_tstamp_complete, ice_ptp_tx_netdev(tx), skb, idx,
+			    tx->tstamps[idx].claim);
 
 		/* Count the number of Tx timestamps that succeeded */
 		pf->ptp.tx_hwtstamp_good++;
 	}
 
+	ice_trace(tx_tstamp_pkt_cleaned, ice_ptp_tx_netdev(tx), skb, idx,
+		  tx->tstamps[idx].claim);
 	skb_tstamp_tx(skb, &shhwtstamps);
 	dev_kfree_skb_any(skb);
 
@@ -1117,8 +1133,12 @@ static void ice_ptp_clear_untracked_tstamps(struct ice_ptp_tx *tx,
 		u8 phy_idx = idx + tx->offset;
 
 		if (tstamp_ready & BIT_ULL(phy_idx) &&
-		    !test_bit(idx, tx->in_use))
-			ice_clear_phy_tstamp(hw, tx->block, phy_idx);
+		    !test_bit(idx, tx->in_use)) {
+			int err = ice_clear_phy_tstamp(hw, tx->block, phy_idx);
+
+			ice_trace(tx_tstamp_unexpected, ice_ptp_tx_netdev(tx),
+				  phy_idx, err);
+		}
 	}
 	spin_unlock_irqrestore(&tx->lock, flags);
 }
@@ -1186,7 +1206,7 @@ static void ice_ptp_tx_tstamp_recover(struct ice_ptp_port *ptp_port,
 	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
 	struct ice_ptp_tx *tx = &ptp_port->tx;
 	unsigned long flags;
-	bool start;
+	bool start, queued;
 
 	spin_lock_irqsave(&tx->lock, flags);
 	start = !tx->disabled && restarts == ptp_port->tx_tstamp_restarts &&
@@ -1206,8 +1226,13 @@ static void ice_ptp_tx_tstamp_recover(struct ice_ptp_port *ptp_port,
 	 * before ice_ptp_deinit_work() cancels the work again.
 	 */
 	if (start && READ_ONCE(pf->ptp.state) == ICE_PTP_READY)
-		kthread_queue_work(pf->ptp.kworker,
-				   &pf->ptp.tx_tstamp_recovery_work);
+		queued = kthread_queue_work(pf->ptp.kworker,
+					    &pf->ptp.tx_tstamp_recovery_work);
+	else
+		queued = false;
+
+	ice_trace(ptp_tx_tstamp_recover, pf, ptp_port->port_num, restarts,
+		  READ_ONCE(ptp_port->tx_tstamp_restarts), start, queued);
 }
 
 /**
@@ -1311,8 +1336,11 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 	/* Read the Tx ready status first */
 	if (tx->has_ready_bitmap) {
 		err = ice_get_phy_tx_tstamp_ready(hw, tx->block, &tstamp_ready);
-		if (err)
+		if (err) {
+			ice_trace(tx_tstamp_ready_fault, ice_ptp_tx_netdev(tx),
+				  tx, -1, err, false);
 			return;
+		}
 	}
 
 	/* Drop packets if the link went down */
@@ -1385,7 +1413,8 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 			continue;
 		}
 
-		ice_trace(tx_tstamp_fw_req, tx->tstamps[idx].skb, idx);
+		ice_trace(tx_tstamp_fw_req, ice_ptp_tx_netdev(tx),
+		    skb, idx, claim);
 
 		/* Reading an E830 timestamp clears it, and E830 processes its
 		 * timestamps while the clock owner may flush its tracker on
@@ -1434,6 +1463,9 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 				dev_warn(ice_pf_to_dev(pf),
 					 "Could not drain Tx timestamp index %u, keeping it reserved\n",
 					 idx);
+				ice_trace(tx_tstamp_ready_fault,
+					  ice_ptp_tx_netdev(tx), tx, idx,
+					  err, true);
 				continue;
 			}
 
@@ -1445,8 +1477,6 @@ static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 			spin_unlock_irqrestore(&tx->lock, flags);
 			continue;
 		}
-
-		ice_trace(tx_tstamp_fw_done, tx->tstamps[idx].skb, idx);
 
 		/* For PHYs which don't implement a proper timestamp ready
 		 * bitmap, verify that the timestamp value is different
@@ -1493,6 +1523,9 @@ skip_ts_read:
 		if (!skb)
 			continue;
 
+		ice_trace(tx_tstamp_fw_done, ice_ptp_tx_netdev(tx),
+		      skb, idx, claim);
+
 		if (drop_ts) {
 			dev_kfree_skb_any(skb);
 			continue;
@@ -1501,6 +1534,17 @@ skip_ts_read:
 		/* Extend the timestamp using cached PHC time */
 		tstamp = ice_ptp_extend_40b_ts(pf, raw_tstamp);
 		if (ice_ptp_tx_tstamp_late(pf, tstamp, submit_ns, pass_ns)) {
+			if (trace_ice_ptp_tx_tstamp_late_enabled()) {
+				bool has_ctrl;
+
+				rcu_read_lock();
+				has_ctrl = ice_get_ctrl_pf(pf) != NULL;
+				rcu_read_unlock();
+				ice_trace(ptp_tx_tstamp_late, pf,
+					  ptp_port->port_num, raw_tstamp,
+					  tstamp, pass_ns - submit_ns,
+					  has_ctrl);
+			}
 			ice_ptp_tx_tstamp_recover(ptp_port, restarts);
 			dev_err_ratelimited(ice_pf_to_dev(pf),
 					    "PTP rejected late Tx timestamp on port %u: raw=0x%010llx extended=%llu\n",
@@ -1511,12 +1555,15 @@ skip_ts_read:
 		}
 		if (tstamp) {
 			shhwtstamps.hwtstamp = ns_to_ktime(tstamp);
-			ice_trace(tx_tstamp_complete, skb, idx);
+			ice_trace(tx_tstamp_complete, ice_ptp_tx_netdev(tx), skb, idx,
+			    claim);
 
 			/* Count the number of Tx timestamps that succeeded */
 			tstamp_good++;
 		}
 
+		ice_trace(tx_tstamp_pkt_cleaned, ice_ptp_tx_netdev(tx), skb,
+			  idx, claim);
 		skb_tstamp_tx(skb, &shhwtstamps);
 		dev_kfree_skb_any(skb);
 	}
@@ -1642,6 +1689,7 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 	struct ice_hw *hw = &pf->hw;
 	unsigned long flags;
 	u64 tstamp_ready;
+	u32 claim;
 	int err;
 	u8 idx;
 
@@ -1649,6 +1697,8 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 	if (err) {
 		dev_dbg(ice_pf_to_dev(pf), "Failed to get the Tx tstamp ready bitmap for block %u, err %d\n",
 			tx->block, err);
+		ice_trace(tx_tstamp_ready_fault, ice_ptp_tx_netdev(tx), tx,
+			  -1, err, false);
 
 		/* Without the bitmap, any pending slot may hold a timestamp,
 		 * and clearing one which is not ready is not safe on every
@@ -1691,6 +1741,7 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 			continue;
 		}
 		skb = tx->tstamps[idx].skb;
+		claim = tx->tstamps[idx].claim;
 		tx->tstamps[idx].skb = NULL;
 
 		/* Count the number of Tx timestamps flushed. Under tx->lock, as
@@ -1724,6 +1775,8 @@ ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 		spin_unlock_irqrestore(&tx->lock, flags);
 
 		/* Free the SKB after we've cleared the bit */
+		ice_trace(tx_tstamp_flushed, ice_ptp_tx_netdev(tx), skb, idx,
+			  claim);
 		dev_kfree_skb_any(skb);
 	}
 }
@@ -1742,8 +1795,16 @@ ice_ptp_mark_tx_tracker_stale(struct ice_ptp_tx *tx)
 	unsigned long flags;
 
 	spin_lock_irqsave(&tx->lock, flags);
-	if (tx->init)
-		bitmap_or(tx->stale, tx->stale, tx->in_use, tx->len);
+	if (tx->init) {
+		u8 idx;
+
+		for_each_set_bit(idx, tx->in_use, tx->len) {
+			ice_trace(tx_tstamp_stale, ice_ptp_tx_netdev(tx),
+				  tx->tstamps[idx].skb, idx,
+				  tx->tstamps[idx].claim);
+			set_bit(idx, tx->stale);
+		}
+	}
 	spin_unlock_irqrestore(&tx->lock, flags);
 }
 
@@ -1861,6 +1922,8 @@ static void ice_ptp_drop_tx_tracker_skbs(struct ice_pf *pf,
 		tx->tstamps[idx].drain_tries = 0;
 		set_bit(idx, tx->stale);
 		pf->ptp.tx_hwtstamp_flushed++;
+		ice_trace(tx_tstamp_flushed, ice_ptp_tx_netdev(tx), skb, idx,
+			  tx->tstamps[idx].claim);
 		dev_kfree_skb_any(skb);
 	}
 	spin_unlock_irqrestore(&tx->lock, flags);
@@ -1947,8 +2010,13 @@ static void ice_ptp_mark_late_tx_tracker_stale(struct ice_ptp_tx *tx, u64 now)
 			u64 submit_ns = tx->tstamps[idx].submit_ns;
 
 			if (submit_ns && (s64)(now - submit_ns) >
-			    ICE_PTP_TX_TSTAMP_LATE_NS)
+			    ICE_PTP_TX_TSTAMP_LATE_NS) {
+				ice_trace(tx_tstamp_stale,
+					  ice_ptp_tx_netdev(tx),
+					  tx->tstamps[idx].skb, idx,
+					  tx->tstamps[idx].claim);
 				set_bit(idx, tx->stale);
+			}
 		}
 	}
 	spin_unlock_irqrestore(&tx->lock, flags);
@@ -2508,6 +2576,30 @@ static void ice_ptp_wait_for_offsets(struct kthread_work *work)
 }
 
 /**
+ * ice_ptp_tx_in_use - Count the Tx timestamp requests in flight
+ * @tx: the PTP Tx timestamp tracker
+ *
+ * Read the tracker under its lock, so that the value cannot belong to a
+ * tracker which is being released while it is read, and report zero for
+ * a tracker which is not initialized.
+ */
+static u32 ice_ptp_tx_in_use(struct ice_ptp_tx *tx)
+{
+	unsigned long flags;
+	u32 count;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	count = tx->init ? bitmap_weight(tx->in_use, tx->len) : 0;
+	spin_unlock_irqrestore(&tx->lock, flags);
+
+	return count;
+}
+
+/* Count the requests in flight only for an enabled tracepoint */
+#define ICE_PTP_TRACE_TX_IN_USE(event, tx) \
+	(trace_ice_##event##_enabled() ? ice_ptp_tx_in_use(tx) : 0)
+
+/**
  * ice_ptp_port_phy_stop_locked - Stop timestamping for a PHY port
  * @ptp_port: PTP port to stop
  *
@@ -2520,6 +2612,9 @@ ice_ptp_port_phy_stop_locked(struct ice_ptp_port *ptp_port)
 	u8 port = ptp_port->port_num;
 	struct ice_hw *hw = &pf->hw;
 	int err;
+
+	ice_trace(ptp_phy_stop, hw, port, true,
+		  ICE_PTP_TRACE_TX_IN_USE(ptp_phy_stop, &ptp_port->tx), 0);
 
 	switch (hw->mac_type) {
 	case ICE_MAC_E810:
@@ -2572,6 +2667,9 @@ ice_ptp_port_phy_stop_locked(struct ice_ptp_port *ptp_port)
 	if (err && err != -EBUSY)
 		dev_err(ice_pf_to_dev(pf), "PTP failed to set PHY port %d down, err %d\n",
 			port, err);
+
+	ice_trace(ptp_phy_stop, hw, port, false,
+		  ICE_PTP_TRACE_TX_IN_USE(ptp_phy_stop, &ptp_port->tx), err);
 
 	return err;
 }
@@ -2673,6 +2771,9 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 		mutex_unlock(&ptp_port->ps_lock);
 		return 0;
 	}
+
+	ice_trace(ptp_phy_restart, hw, port, true, ptp_port->link_up,
+		  ICE_PTP_TRACE_TX_IN_USE(ptp_phy_restart, &ptp_port->tx), 0);
 
 	switch (hw->mac_type) {
 	case ICE_MAC_E810:
@@ -2787,6 +2888,8 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 		dev_err(ice_pf_to_dev(pf), "PTP failed to restart PHY port %u with err %pe; Timestamping not enabled; A link-toggle may recover.\n",
 			port, ERR_PTR(err));
 
+	ice_trace(ptp_phy_restart, hw, port, false, ptp_port->link_up,
+		  ICE_PTP_TRACE_TX_IN_USE(ptp_phy_restart, &ptp_port->tx), err);
 	mutex_unlock(&ptp_port->ps_lock);
 
 	return err;
@@ -2918,6 +3021,7 @@ void ice_ptp_link_fault(struct ice_pf *pf, u32 lport)
 	if (pf->ptp.state != ICE_PTP_READY || pf->hw.reset_ongoing)
 		return;
 
+	ice_trace(ptp_link_fault, pf, lport);
 	ice_ptp_port_phy_stop_checked(ptp_port);
 	if (READ_ONCE(ptp_port->link_up)) {
 		WRITE_ONCE(ptp_port->link_fault_tries, 0);
@@ -4409,7 +4513,8 @@ s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
 		 * tracker lock
 		 */
 		set_bit(idx, tx->in_use);
-		ice_trace(tx_tstamp_request, skb, idx);
+		ice_trace(tx_tstamp_request, ice_ptp_tx_netdev(tx), skb, idx,
+		  tx->tstamps[idx].claim);
 	}
 
 	spin_unlock_irqrestore(&tx->lock, flags);
@@ -4847,15 +4952,28 @@ static void ice_ptp_recover_invalid_tx_tstamp(struct ice_pf *pf)
 	dev_warn_ratelimited(ice_pf_to_dev(pf),
 			     "Recovering invalid PTP Tx timestamp on port %u\n",
 			     port->port_num);
+	ice_trace(ptp_tx_recovery, pf, port->port_num, true,
+		  READ_ONCE(port->link_up), 0,
+		  ICE_PTP_TRACE_TX_IN_USE(ptp_tx_recovery, &port->tx), false);
 	err = ice_ptp_port_phy_restart(port);
-	if (!err || ++port->tx_tstamp_recovery_tries <
-		    ICE_PTP_TX_TSTAMP_RECOVERY_TRIES)
+	if (!err) {
+		ice_trace(ptp_tx_recovery, pf, port->port_num, false,
+			  READ_ONCE(port->link_up), err, 0, false);
 		return;
+	}
+	if (++port->tx_tstamp_recovery_tries <
+	    ICE_PTP_TX_TSTAMP_RECOVERY_TRIES) {
+		ice_trace(ptp_tx_recovery, pf, port->port_num, false,
+			  READ_ONCE(port->link_up), err, 0, true);
+		return;
+	}
 
 	/* Give up. Tx timestamping stays disabled until the next restart. */
 	port->tx_tstamp_recovery_tries = 0;
 	scoped_guard(spinlock_irqsave, &port->tx.lock)
 		WRITE_ONCE(port->tx_tstamp_recovery_pending, false);
+	ice_trace(ptp_tx_recovery, pf, port->port_num, false,
+		  READ_ONCE(port->link_up), err, 0, false);
 	dev_err(ice_pf_to_dev(pf),
 		"Failed to recover invalid PTP Tx timestamp on port %u, err %d; Tx timestamps disabled until the PHY is next restarted\n",
 		port->port_num, err);

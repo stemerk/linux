@@ -8,6 +8,7 @@
 #include "ice_txrx_lib.h"
 #include "ice_eswitch.h"
 #include "ice_lib.h"
+#include "ice_trace.h"
 
 /**
  * ice_release_rx_desc - Store the new tail and head values
@@ -188,6 +189,12 @@ ice_ptp_rx_hwts_to_skb(struct ice_rx_ring *rx_ring,
 		       struct sk_buff *skb)
 {
 	u64 ts_ns = ice_ptp_get_rx_hwts(rx_desc, &rx_ring->pkt_ctx);
+
+	if (!ts_ns &&
+	    (rx_desc->wb.time_stamp_low & ICE_PTP_TS_VALID))
+		ice_trace(rx_hwtstamp_discard,
+			  rx_ring->vsi ? rx_ring->vsi->netdev : NULL, skb,
+			  rx_ring->pkt_ctx.cached_phctime);
 
 	skb_hwtstamps(skb)->hwtstamp = ns_to_ktime(ts_ns);
 }

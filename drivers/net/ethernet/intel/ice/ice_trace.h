@@ -238,28 +238,40 @@ DEFINE_XMIT_TEMPLATE_OP_EVENT(ice_xmit_frame_ring);
 DEFINE_XMIT_TEMPLATE_OP_EVENT(ice_xmit_frame_ring_drop);
 
 DECLARE_EVENT_CLASS(ice_tx_tstamp_template,
-		    TP_PROTO(struct sk_buff *skb, int idx),
+		    TP_PROTO(struct net_device *ndev, struct sk_buff *skb,
+			     u8 idx, u32 seq),
 
-		    TP_ARGS(skb, idx),
+		    TP_ARGS(ndev, skb, idx, seq),
 
-		    TP_STRUCT__entry(__field(void *, skb)
-				     __field(int, idx)),
+		    TP_STRUCT__entry(__array(char, netdev_name, IFNAMSIZ)
+				     __field(void *, skb)
+				     __field(u8, idx)
+				     __field(u32, seq)),
 
-		    TP_fast_assign(__entry->skb = skb;
-				   __entry->idx = idx;),
+		    TP_fast_assign(strscpy(__entry->netdev_name,
+					   ndev ? netdev_name(ndev) : "-",
+					   IFNAMSIZ);
+				   __entry->skb = skb;
+				   __entry->idx = idx;
+				   __entry->seq = seq;),
 
-		    TP_printk("skb %p idx %d",
-			      __entry->skb, __entry->idx)
+		    TP_printk("netdev=%s idx=%u seq=%u skb=%p",
+			      __entry->netdev_name, __entry->idx,
+			      __entry->seq, __entry->skb)
 );
 #define DEFINE_TX_TSTAMP_OP_EVENT(name) \
 DEFINE_EVENT(ice_tx_tstamp_template, name, \
-	     TP_PROTO(struct sk_buff *skb, int idx), \
-	     TP_ARGS(skb, idx))
+	     TP_PROTO(struct net_device *ndev, struct sk_buff *skb, \
+		      u8 idx, u32 seq), \
+	     TP_ARGS(ndev, skb, idx, seq))
 
 DEFINE_TX_TSTAMP_OP_EVENT(ice_tx_tstamp_request);
 DEFINE_TX_TSTAMP_OP_EVENT(ice_tx_tstamp_fw_req);
 DEFINE_TX_TSTAMP_OP_EVENT(ice_tx_tstamp_fw_done);
 DEFINE_TX_TSTAMP_OP_EVENT(ice_tx_tstamp_complete);
+DEFINE_TX_TSTAMP_OP_EVENT(ice_tx_tstamp_pkt_cleaned);
+DEFINE_TX_TSTAMP_OP_EVENT(ice_tx_tstamp_stale);
+DEFINE_TX_TSTAMP_OP_EVENT(ice_tx_tstamp_flushed);
 
 /* Trace event for Rx timestamp */
 TRACE_EVENT(ice_rx_hwtstamp,
@@ -277,6 +289,258 @@ TRACE_EVENT(ice_rx_hwtstamp,
 
 	    TP_printk("cached_time=%llu ts_high=%u ts_ns=%llu",
 		      __entry->cached_time, __entry->ts_high, __entry->ts_ns)
+);
+
+TRACE_EVENT(ice_rx_hwtstamp_discard,
+	    TP_PROTO(struct net_device *ndev, struct sk_buff *skb,
+		     u64 cached_time),
+
+	    TP_ARGS(ndev, skb, cached_time),
+
+	    TP_STRUCT__entry(__array(char, netdev_name, IFNAMSIZ)
+			     __field(void *, skb)
+			     __field(u64, cached_time)),
+
+	    TP_fast_assign(strscpy(__entry->netdev_name,
+				   ndev ? netdev_name(ndev) : "-",
+				   IFNAMSIZ);
+			   __entry->skb = skb;
+			   __entry->cached_time = cached_time;),
+
+	    TP_printk("netdev=%s skb=%p cached_time=%llu",
+		      __entry->netdev_name, __entry->skb,
+		      __entry->cached_time)
+);
+
+DECLARE_EVENT_CLASS(ice_tx_tstamp_fault_template,
+		    TP_PROTO(struct net_device *ndev, struct ice_ptp_tx *tx,
+			     int idx, int err, bool stuck),
+
+		    TP_ARGS(ndev, tx, idx, err, stuck),
+
+		    TP_STRUCT__entry(__array(char, dev_name, IFNAMSIZ)
+				     __field(void *, tx)
+				     __field(int, idx)
+				     __field(int, err)
+				     __field(bool, stuck)),
+
+		    TP_fast_assign(strscpy(__entry->dev_name,
+					   ndev ? netdev_name(ndev) : "-",
+					   IFNAMSIZ);
+				   __entry->tx = tx;
+				   __entry->idx = idx;
+				   __entry->err = err;
+				   __entry->stuck = stuck;),
+
+		    TP_printk("netdev=%s tx=%p idx=%d err=%d stuck=%d",
+			      __entry->dev_name, __entry->tx, __entry->idx,
+			      __entry->err, __entry->stuck)
+);
+
+DEFINE_EVENT(ice_tx_tstamp_fault_template, ice_tx_tstamp_ready_fault,
+	     TP_PROTO(struct net_device *ndev, struct ice_ptp_tx *tx,
+		      int idx, int err, bool stuck),
+	     TP_ARGS(ndev, tx, idx, err, stuck));
+
+TRACE_EVENT(ice_tx_tstamp_unexpected,
+	    TP_PROTO(struct net_device *ndev, u8 phy_idx, int err),
+
+	    TP_ARGS(ndev, phy_idx, err),
+
+	    TP_STRUCT__entry(__array(char, dev_name, IFNAMSIZ)
+			     __field(u8, phy_idx)
+			     __field(int, err)),
+
+	    TP_fast_assign(strscpy(__entry->dev_name,
+				   ndev ? netdev_name(ndev) : "-",
+				   IFNAMSIZ);
+			   __entry->phy_idx = phy_idx;
+			   __entry->err = err;),
+
+	    TP_printk("netdev=%s phy_idx=%u clear_err=%d",
+		      __entry->dev_name, __entry->phy_idx, __entry->err)
+);
+
+TRACE_EVENT(ice_ptp_tx_tstamp_late,
+	    TP_PROTO(struct ice_pf *pf, u8 port, u64 raw_tstamp, u64 tstamp,
+		     u64 elapsed_ns, bool has_ctrl_pf),
+
+	    TP_ARGS(pf, port, raw_tstamp, tstamp, elapsed_ns, has_ctrl_pf),
+
+	    TP_STRUCT__entry(__field(void *, pf)
+			     __field(u8, port)
+			     __field(u64, raw_tstamp)
+			     __field(u64, tstamp)
+			     __field(u64, elapsed_ns)
+			     __field(bool, has_ctrl_pf)),
+
+	    TP_fast_assign(__entry->pf = pf;
+			   __entry->port = port;
+			   __entry->raw_tstamp = raw_tstamp;
+			   __entry->tstamp = tstamp;
+			   __entry->elapsed_ns = elapsed_ns;
+			   __entry->has_ctrl_pf = has_ctrl_pf;),
+
+	    TP_printk("pf=%p p=%u raw=0x%llx ext=%llu elapsed_ns=%llu ctrl=%d",
+		      __entry->pf, __entry->port, __entry->raw_tstamp,
+		      __entry->tstamp, __entry->elapsed_ns,
+		      __entry->has_ctrl_pf)
+);
+
+TRACE_EVENT(ice_ptp_tx_tstamp_recover,
+	    TP_PROTO(struct ice_pf *pf, u8 port, u32 restarts_at_tstamp,
+		     u32 restarts, bool start, bool queued),
+
+	    TP_ARGS(pf, port, restarts_at_tstamp, restarts, start, queued),
+
+	    TP_STRUCT__entry(__field(void *, pf)
+			     __field(u8, port)
+			     __field(u32, restarts_at_tstamp)
+			     __field(u32, restarts)
+			     __field(bool, start)
+			     __field(bool, queued)),
+
+	    TP_fast_assign(__entry->pf = pf;
+			   __entry->port = port;
+			   __entry->restarts_at_tstamp = restarts_at_tstamp;
+			   __entry->restarts = restarts;
+			   __entry->start = start;
+			   __entry->queued = queued;),
+
+	    TP_printk("pf=%p p=%u restarts_at_tstamp=%u restarts=%u start=%d queued=%d",
+		      __entry->pf, __entry->port,
+		      __entry->restarts_at_tstamp, __entry->restarts,
+		      __entry->start, __entry->queued)
+);
+
+TRACE_EVENT(ice_ptp_tx_recovery,
+	    TP_PROTO(struct ice_pf *pf, u8 port, bool start, bool link_up,
+		     int err, u32 in_use, bool retry),
+
+	    TP_ARGS(pf, port, start, link_up, err, in_use, retry),
+
+	    TP_STRUCT__entry(__field(void *, pf)
+			     __field(u8, port)
+			     __field(bool, start)
+			     __field(bool, link_up)
+			     __field(int, err)
+			     __field(u32, in_use)
+			     __field(bool, retry)),
+
+	    TP_fast_assign(__entry->pf = pf;
+			   __entry->port = port;
+			   __entry->start = start;
+			   __entry->link_up = link_up;
+			   __entry->err = err;
+			   __entry->in_use = in_use;
+			   __entry->retry = retry;),
+
+	    TP_printk("pf=%p p=%u start=%d up=%d err=%d in_use=%u retry=%d",
+		      __entry->pf, __entry->port, __entry->start,
+		      __entry->link_up, __entry->err, __entry->in_use,
+		      __entry->retry)
+);
+
+TRACE_EVENT(ice_ptp_link_fault,
+	    TP_PROTO(struct ice_pf *pf, u32 port),
+
+	    TP_ARGS(pf, port),
+
+	    TP_STRUCT__entry(__field(void *, pf)
+			     __field(u32, port)),
+
+	    TP_fast_assign(__entry->pf = pf;
+			   __entry->port = port;),
+
+	    TP_printk("pf=%p port=%u", __entry->pf, __entry->port)
+);
+
+TRACE_EVENT(ice_ptp_phy_stop,
+	    TP_PROTO(struct ice_hw *hw, u8 port, bool start, u32 pending,
+		     int err),
+
+	    TP_ARGS(hw, port, start, pending, err),
+
+	    TP_STRUCT__entry(__field(void *, hw)
+			     __field(u8, port)
+			     __field(bool, start)
+			     __field(u32, pending)
+			     __field(int, err)),
+
+	    TP_fast_assign(__entry->hw = hw;
+			   __entry->port = port;
+			   __entry->start = start;
+			   __entry->pending = pending;
+			   __entry->err = err;),
+
+	    TP_printk("hw=%p port=%u start=%d in_use=%u err=%d",
+		      __entry->hw, __entry->port, __entry->start,
+		      __entry->pending, __entry->err)
+);
+
+TRACE_EVENT(ice_ptp_phy_restart,
+	    TP_PROTO(struct ice_hw *hw, u8 port, bool start, bool link_up,
+		     u32 pending, int err),
+
+	    TP_ARGS(hw, port, start, link_up, pending, err),
+
+	    TP_STRUCT__entry(__field(void *, hw)
+			     __field(u8, port)
+			     __field(bool, start)
+			     __field(bool, link_up)
+			     __field(u32, pending)
+			     __field(int, err)),
+
+	    TP_fast_assign(__entry->hw = hw;
+			   __entry->port = port;
+			   __entry->start = start;
+			   __entry->link_up = link_up;
+			   __entry->pending = pending;
+			   __entry->err = err;),
+
+	    TP_printk("hw=%p port=%u start=%d up=%d in_use=%u err=%d",
+		      __entry->hw, __entry->port, __entry->start,
+		      __entry->link_up, __entry->pending, __entry->err)
+);
+
+TRACE_EVENT(ice_ptp_phy_soft_reset,
+	    TP_PROTO(struct ice_hw *hw, u8 port, bool start, int err),
+
+	    TP_ARGS(hw, port, start, err),
+
+	    TP_STRUCT__entry(__field(void *, hw)
+			     __field(u8, port)
+			     __field(bool, start)
+			     __field(int, err)),
+
+	    TP_fast_assign(__entry->hw = hw;
+			   __entry->port = port;
+			   __entry->start = start;
+			   __entry->err = err;),
+
+	    TP_printk("hw=%p port=%u start=%d err=%d",
+		      __entry->hw, __entry->port, __entry->start,
+		      __entry->err)
+);
+
+TRACE_EVENT(ice_ptp_tx_memory,
+	    TP_PROTO(struct ice_hw *hw, u8 port, bool reset, int err),
+
+	    TP_ARGS(hw, port, reset, err),
+
+	    TP_STRUCT__entry(__field(void *, hw)
+			     __field(u8, port)
+			     __field(bool, reset)
+			     __field(int, err)),
+
+	    TP_fast_assign(__entry->hw = hw;
+			   __entry->port = port;
+			   __entry->reset = reset;
+			   __entry->err = err;),
+
+	    TP_printk("hw=%p port=%u reset=%d err=%d",
+		      __entry->hw, __entry->port, __entry->reset,
+		      __entry->err)
 );
 
 DECLARE_EVENT_CLASS(ice_esw_br_fdb_template,

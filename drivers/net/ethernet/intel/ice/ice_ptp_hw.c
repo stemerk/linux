@@ -6,6 +6,7 @@
 #include "ice_common.h"
 #include "ice_ptp_hw.h"
 #include "ice_ptp_consts.h"
+#include "ice_trace.h"
 
 static struct dpll_pin_frequency ice_cgu_pin_freq_common[] = {
 	DPLL_PIN_FREQUENCY_1PPS,
@@ -411,7 +412,9 @@ static int ice_ptp_init_phc_e825c(struct ice_hw *hw)
 
 	/* Soft reset all ports, to ensure everything is at a clean state */
 	for (int port = 0; port < hw->ptp.num_lports; port++) {
+		ice_trace(ptp_phy_soft_reset, hw, port, true, 0);
 		err = ice_ptp_phy_soft_reset_eth56g(hw, port);
+		ice_trace(ptp_phy_soft_reset, hw, port, false, err);
 		if (err) {
 			ice_debug(hw, ICE_DBG_PTP, "Failed to soft reset port %d, err %d\n",
 				  port, err);
@@ -2254,7 +2257,9 @@ int ice_start_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 	if (err)
 		return err;
 
+	ice_trace(ptp_phy_soft_reset, hw, port, true, 0);
 	err = ice_ptp_phy_soft_reset_eth56g(hw, port);
+	ice_trace(ptp_phy_soft_reset, hw, port, false, err);
 	if (err)
 		return err;
 
@@ -6030,6 +6035,7 @@ void ice_ptp_reset_ts_memory(struct ice_hw *hw)
 	switch (hw->mac_type) {
 	case ICE_MAC_GENERIC:
 		ice_ptp_reset_ts_memory_e82x(hw);
+		ice_trace(ptp_tx_memory, hw, 0, true, 0);
 		break;
 	default:
 		return;
