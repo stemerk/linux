@@ -2823,6 +2823,7 @@ static int ice_ptp_gpio_enable(struct ptp_clock_info *info,
 	{
 		struct ptp_perout_request *cached =
 			&pf->ptp.perout_rqs[rq->perout.index];
+		bool was_enabled = cached->period.sec || cached->period.nsec;
 
 		err = ice_ptp_cfg_perout(pf, &rq->perout, on);
 		if (!err) {
@@ -2830,6 +2831,18 @@ static int ice_ptp_gpio_enable(struct ptp_clock_info *info,
 		} else {
 			cached->period.sec = 0;
 			cached->period.nsec = 0;
+			/* The output of the previous request may still
+			 * run. Disable it, so that the hardware matches
+			 * the empty cache. Skip a channel which never had
+			 * a successful request then: it left no output
+			 * running, and the disable clears the adapter-wide
+			 * 1PPS output enable on E825, which the other
+			 * channels may still need.
+			 */
+			if (on && was_enabled &&
+			    ice_ptp_cfg_perout(pf, &rq->perout, 0))
+				dev_warn(ice_pf_to_dev(pf), "Failed to disable periodic output %u after a failed request\n",
+					 rq->perout.index);
 		}
 		return err;
 	}
