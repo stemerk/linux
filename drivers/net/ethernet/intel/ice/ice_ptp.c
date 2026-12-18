@@ -1066,9 +1066,13 @@ static void ice_ptp_reset_cached_phctime(struct ice_pf *pf)
 	 */
 	err = ice_ptp_update_cached_phctime(pf);
 	if (err) {
-		/* If another thread is updating the Rx rings, we won't
-		 * properly reset them here. This could lead to reporting of
-		 * invalid timestamps, but there isn't much we can do.
+		/* The update could not be completed immediately: a
+		 * reconfiguration holds the PF busy. The delayed work
+		 * item retries it soon. Until then Rx timestamps are
+		 * extended against the cached PHC time, which
+		 * ice_ptp_update_cached_phctime() publishes as zero
+		 * when it cannot read the source clock; they are
+		 * dropped then.
 		 */
 		dev_warn(dev, "%s: unable to immediately update cached PHC time, err %d\n",
 			 __func__, err);
