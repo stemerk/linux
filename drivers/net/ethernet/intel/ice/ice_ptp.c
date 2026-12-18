@@ -3604,11 +3604,18 @@ void ice_ptp_init(struct ice_pf *pf)
 	 * configure the PTP clock device to represent it.
 	 */
 	if (ice_pf_src_tmr_owned(pf)) {
-		ice_ptp_setup_adapter(pf);
-
 		err = ice_ptp_init_owner(pf);
 		if (err)
 			goto err_exit;
+
+		/* Publish the control PF only once the source clock has
+		 * been programmed. Secondary PFs take a published
+		 * control PF as permission to read and command the
+		 * timesync registers, and must not sample GLTSYN_TIME
+		 * before the initial time or load GLTSYN_INCVAL before
+		 * ice_ptp_write_incval() have landed.
+		 */
+		ice_ptp_setup_adapter(pf);
 	}
 
 	ptp->port.tx_clk = ICE_REF_CLK_ENET;
