@@ -1182,7 +1182,7 @@ static inline struct ice_hw *ice_get_primary_hw(struct ice_pf *pf)
  * while holding adapter->ctrl_pf_lock.
  *
  * Return: A pointer to ice_pf structure which is Control PF,
- * NULL if it's not initialized yet.
+ * NULL if no control PF currently owns the adapter PTP clock.
  */
 static inline struct ice_pf *ice_get_ctrl_pf(struct ice_pf *pf)
 {

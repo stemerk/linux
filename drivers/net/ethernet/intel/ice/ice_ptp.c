@@ -2749,8 +2749,11 @@ static long ice_ptp_create_clock(struct ice_pf *pf)
 		return PTR_ERR(clock);
 	}
 
-	/* Sibling PFs read it locklessly, see ice_ptp_clock_index() */
-	WRITE_ONCE(pf->ptp.clock, clock);
+	/* Sibling PFs read it locklessly with acquire ordering, paired
+	 * with ice_ptp_clock_index(): a PF that sees the clock pointer also
+	 * sees the index that ptp_clock_register() has written.
+	 */
+	smp_store_release(&pf->ptp.clock, clock);
 
 	return 0;
 }
@@ -3421,7 +3424,7 @@ int ice_ptp_clock_index(struct ice_pf *pf)
 	if (!ctrl_ptp)
 		return -1;
 
-	clock = READ_ONCE(ctrl_ptp->clock);
+	clock = smp_load_acquire(&ctrl_ptp->clock);
 
 	return clock ? ptp_clock_index(clock) : -1;
 }
@@ -3482,7 +3485,7 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 
 	return 0;
 err_clk:
-	pf->ptp.clock = NULL;
+	WRITE_ONCE(pf->ptp.clock, NULL);
 err_exit:
 	return err;
 
@@ -3661,7 +3664,7 @@ err_exit:
 	/* If we registered a PTP clock, release it */
 	if (pf->ptp.clock) {
 		ptp_clock_unregister(ptp->clock);
-		pf->ptp.clock = NULL;
+		WRITE_ONCE(pf->ptp.clock, NULL);
 	}
 	/* Keep ICE_PTP_UNINIT state to avoid ambiguity at driver unload
 	 * and to avoid duplicated resources release.
@@ -3690,7 +3693,7 @@ void ice_ptp_release(struct ice_pf *pf)
 		 */
 		if (pf->ptp.clock) {
 			ptp_clock_unregister(pf->ptp.clock);
-			pf->ptp.clock = NULL;
+			WRITE_ONCE(pf->ptp.clock, NULL);
 		}
 
 		return;
@@ -3725,7 +3728,7 @@ void ice_ptp_release(struct ice_pf *pf)
 	ice_ptp_disable_all_perout(pf);
 
 	ptp_clock_unregister(pf->ptp.clock);
-	pf->ptp.clock = NULL;
+	WRITE_ONCE(pf->ptp.clock, NULL);
 
 	dev_info(ice_pf_to_dev(pf), "Removed PTP clock\n");
 }
