@@ -5075,6 +5075,8 @@ static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
 static void __ice_ptp_rebuild(struct ice_pf *pf,
 			      enum ice_reset_req reset_type);
 
+#define ICE_PTP_PEER_PREP_RETRIES	100
+
 /**
  * ice_ptp_prepare_rebuild_sec - Prepare second NAC for PTP reset or rebuild
  * @pf: Board private structure
@@ -5083,7 +5085,9 @@ static void __ice_ptp_rebuild(struct ice_pf *pf,
  *
  * Context: Called with the state lock of @pf, the clock owner, held.
  * Acquires the state lock of each secondary PF under it to rebuild it, and
- * only tries to acquire it to prepare it, skipping a PF which holds it.
+ * only tries to acquire it to prepare it, waiting briefly for a bounded
+ * PHC operation which holds it; a peer outside READY prepares itself as
+ * part of its own reset or rebuild.
  */
 static void ice_ptp_prepare_rebuild_sec(struct ice_pf *pf, bool rebuild,
 					enum ice_reset_req reset_type)
@@ -5110,14 +5114,33 @@ static void ice_ptp_prepare_rebuild_sec(struct ice_pf *pf, bool rebuild,
 						  SINGLE_DEPTH_NESTING);
 				__ice_ptp_rebuild(peer_pf, reset_type);
 				mutex_unlock(&peer_pf->ptp.state_lock);
-			} else if (mutex_trylock(&peer_pf->ptp.state_lock)) {
-				/* A busy peer may be finishing its own rebuild,
-				 * which nothing would follow if it were prepared
-				 * again here.
+			} else {
+				unsigned int tries = 0;
+
+				/* A peer outside READY prepares itself as
+				 * part of its own reset or rebuild. The
+				 * state lock is otherwise held only for
+				 * bounded PHC and link reconfiguration
+				 * operations, so wait for one rather than
+				 * leaving a READY peer timestamping against
+				 * a source clock which stops below.
 				 */
-				__ice_ptp_prepare_for_reset(peer_pf,
-							    reset_type);
-				mutex_unlock(&peer_pf->ptp.state_lock);
+				for (;;) {
+					if (mutex_trylock(&peer_pf->ptp.state_lock)) {
+						__ice_ptp_prepare_for_reset(peer_pf,
+									    reset_type);
+						mutex_unlock(&peer_pf->ptp.state_lock);
+						break;
+					}
+					if (READ_ONCE(peer_pf->ptp.state) != ICE_PTP_READY)
+						break;
+					if (tries++ >= ICE_PTP_PEER_PREP_RETRIES) {
+						dev_warn(ice_pf_to_dev(pf), "Failed to prepare PTP of PF %u for the reset; its timestamps may be lost\n",
+							 peer_pf->hw.pf_id);
+						break;
+					}
+					usleep_range(1000, 2000);
+				}
 			}
 		}
 
