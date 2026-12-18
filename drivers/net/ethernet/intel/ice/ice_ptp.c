@@ -1547,15 +1547,6 @@ static int ice_ptp_cfg_phy_interrupt(struct ice_pf *pf, bool ena, u32 threshold)
 }
 
 /**
- * ice_ptp_reset_phy_timestamping - Reset PHY timestamping block
- * @pf: Board private structure
- */
-static void ice_ptp_reset_phy_timestamping(struct ice_pf *pf)
-{
-	ice_ptp_port_phy_restart(&pf->ptp.port);
-}
-
-/**
  * ice_ptp_restart_all_phy - Restart all PHYs to recalibrate timestamping
  * @pf: Board private structure
  */
@@ -3641,8 +3632,12 @@ void ice_ptp_init(struct ice_pf *pf)
 	if (err)
 		goto err_clean_pf;
 
-	/* Start the PHY timestamping block */
-	ice_ptp_reset_phy_timestamping(pf);
+	/* Restart the PHY timestamping block of this port and of every
+	 * other port on the adapter, the same way ice_ptp_rebuild_owner()
+	 * does, to restore the ports of PFs which stayed up while this PF
+	 * became the clock owner.
+	 */
+	ice_ptp_restart_all_phy(pf);
 
 	/* Configure initial Tx interrupt settings */
 	ice_ptp_cfg_tx_interrupt(pf);
