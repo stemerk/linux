@@ -5187,6 +5187,9 @@ static void __ice_ptp_prepare_for_reset(struct ice_pf *pf,
 
 	/* Disable source clock */
 	wr32(&pf->hw, GLTSYN_ENA(src_tmr), (u32)~GLTSYN_ENA_TSYN_ENA_M);
+
+	if (ice_pf_src_tmr_owned(pf))
+		ptp->src_tmr_stopped = true;
 }
 
 /**
@@ -5418,10 +5421,16 @@ static void __ice_ptp_rebuild(struct ice_pf *pf,
 			goto err;
 	}
 
-	if (ice_pf_src_tmr_owned(pf) && reset_type != ICE_RESET_PFR) {
+	/* A PF reset rebuild after a failed full reset still finds the
+	 * source clock stopped by the earlier global preparation, and must
+	 * reprogram it despite the PF reset type.
+	 */
+	if (ice_pf_src_tmr_owned(pf) &&
+	    (reset_type != ICE_RESET_PFR || ptp->src_tmr_stopped)) {
 		err = ice_ptp_rebuild_owner(pf);
 		if (err)
 			goto err;
+		ptp->src_tmr_stopped = false;
 	}
 
 	ice_ptp_restart_tx_drain(&ptp->port.tx);
@@ -5634,6 +5643,9 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 	struct ice_hw *hw = &pf->hw;
 	struct timespec64 ts;
 	int err;
+
+	/* The source clock is programmed fresh below */
+	pf->ptp.src_tmr_stopped = false;
 
 	err = ice_ptp_init_phc_locked(pf);
 	if (err) {

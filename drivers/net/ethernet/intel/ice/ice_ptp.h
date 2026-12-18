@@ -321,6 +321,9 @@ struct ice_ptp_pin_desc {
  * @global_prep_pending: PTP is RESETTING, but was only prepared for a PF
  *                       reset, see ice_ptp_prepare_for_reset(). Protected
  *                       by @state_lock
+ * @src_tmr_stopped: the global reset preparation stopped the source timer
+ *                   of the clock owner; a rebuild must reprogram it whatever
+ *                   the reset type. Protected by @state_lock
  * @state_lock: serializes the state changes of ice_ptp_init(),
  *              ice_ptp_rebuild(), reset preparation and failure handling,
  *              the link status handling, and the timestamp mode updates
@@ -381,6 +384,7 @@ struct ice_ptp_pin_desc {
 struct ice_ptp {
 	enum ice_ptp_state state;
 	bool global_prep_pending;
+	bool src_tmr_stopped;
 	struct mutex state_lock; /* see @state_lock above */
 	enum ice_ptp_tx_interrupt tx_interrupt_mode;
 	bool tx_tstamp_resume_stale;
