@@ -240,6 +240,12 @@ void ice_process_health_status_event(struct ice_pf *pf, struct ice_rq_event_info
 		status_code = le16_to_cpu(health_info->health_status_code);
 		health_code = ice_get_health_status(status_code);
 
+		if (status_code == ICE_AQC_HEALTH_STATUS_ERR_PARALLEL_FAULT &&
+		    le16_to_cpu(health_info->event_source) ==
+		    ICE_AQC_HEALTH_STATUS_PORT)
+			ice_ptp_link_fault(pf,
+					   le32_to_cpu(health_info->internal_data1));
+
 		if (health_code) {
 			switch (le16_to_cpu(health_info->event_source)) {
 			case ICE_AQC_HEALTH_STATUS_GLOBAL:

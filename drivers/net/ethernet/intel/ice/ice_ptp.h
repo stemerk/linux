@@ -60,6 +60,13 @@
  *
  */
 
+/* Time a link-down event is given to follow an E825 parallel fault handled
+ * with the link up, before the PHY timestamping block is restarted
+ */
+#define ICE_PTP_LINK_FAULT_RESTART_DELAY_NS	(1ULL * NSEC_PER_SEC)
+/* Failed PHY restarts after an E825 parallel fault before giving up */
+#define ICE_PTP_LINK_FAULT_RESTART_TRIES	5
+
 /**
  * struct ice_tx_tstamp - Tracking for a single Tx timestamp
  * @skb: pointer to the SKB for this timestamp request
@@ -180,6 +187,11 @@ struct ice_ptp_tx {
  *               which sweeps it. Taken with the port ps_lock held on the
  *               PHY timer start, and by the clock owner around the
  *               PHC initialization. Initialized at probe.
+ * @link_fault_ns: monotonic time of an E825 parallel fault handled with the
+ *                 link up, after which the PHY is restarted unless a link
+ *                 status event comes first, or 0. Accessed without holding
+ *                 a lock, with READ_ONCE(), WRITE_ONCE() and cmpxchg64().
+ * @link_fault_tries: failed PHY restarts after a parallel fault
  * @tx_fifo_busy_cnt: number of times the Tx FIFO was busy
  * @port_num: the port number this structure represents
  * @tx_clk: currently active Tx reference clock source
@@ -193,6 +205,8 @@ struct ice_ptp_port {
 	struct mutex ps_lock; /* protects overall PTP PHY start procedure */
 	bool link_up;
 	struct mutex phy_ts_lock; /* see ice_ptp_tx_tstamp_owner() */
+	u64 link_fault_ns;
+	u8 link_fault_tries;
 	u8 tx_fifo_busy_cnt;
 	u8 port_num;
 	enum ice_e825c_ref_clk tx_clk;
@@ -401,6 +415,7 @@ void ice_ptp_reset_failed(struct ice_pf *pf);
 void ice_ptp_init(struct ice_pf *pf);
 void ice_ptp_release(struct ice_pf *pf);
 void ice_ptp_link_change(struct ice_pf *pf, bool linkup);
+void ice_ptp_link_fault(struct ice_pf *pf, u32 lport);
 void ice_ptp_queue_work(struct ice_pf *pf);
 #else /* IS_ENABLED(CONFIG_PTP_1588_CLOCK) */
 
@@ -472,6 +487,10 @@ static inline void ice_ptp_reset_failed(struct ice_pf *pf) { }
 static inline void ice_ptp_init(struct ice_pf *pf) { }
 static inline void ice_ptp_release(struct ice_pf *pf) { }
 static inline void ice_ptp_link_change(struct ice_pf *pf, bool linkup)
+{
+}
+
+static inline void ice_ptp_link_fault(struct ice_pf *pf, u32 lport)
 {
 }
 

@@ -2257,19 +2257,19 @@ static void ice_ptp_wait_for_offsets(struct kthread_work *work)
 }
 
 /**
- * ice_ptp_port_phy_stop - Stop timestamping for a PHY port
+ * ice_ptp_port_phy_stop_locked - Stop timestamping for a PHY port
  * @ptp_port: PTP port to stop
+ *
+ * Context: must hold @ptp_port->ps_lock.
  */
 static int
-ice_ptp_port_phy_stop(struct ice_ptp_port *ptp_port)
+ice_ptp_port_phy_stop_locked(struct ice_ptp_port *ptp_port)
 {
 	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
 	u8 port = ptp_port->port_num;
 	struct ice_hw *hw = &pf->hw;
 	unsigned long flags;
 	int err;
-
-	mutex_lock(&ptp_port->ps_lock);
 
 	switch (hw->mac_type) {
 	case ICE_MAC_E810:
@@ -2298,6 +2298,45 @@ ice_ptp_port_phy_stop(struct ice_ptp_port *ptp_port)
 		dev_err(ice_pf_to_dev(pf), "PTP failed to set PHY port %d down, err %d\n",
 			port, err);
 
+	return err;
+}
+
+/**
+ * ice_ptp_port_phy_stop - Stop timestamping for a PHY port
+ * @ptp_port: PTP port to stop
+ */
+static int
+ice_ptp_port_phy_stop(struct ice_ptp_port *ptp_port)
+{
+	int err;
+
+	mutex_lock(&ptp_port->ps_lock);
+	err = ice_ptp_port_phy_stop_locked(ptp_port);
+	mutex_unlock(&ptp_port->ps_lock);
+
+	return err;
+}
+
+/**
+ * ice_ptp_port_phy_stop_checked - Stop PHY timestamping unless PTP is gone
+ * @ptp_port: PTP port to stop
+ *
+ * Callers which do not hold the PTP state lock check the PTP state without
+ * it. Re-check it under ps_lock, as PTP may have been released meanwhile,
+ * before touching the PHY.
+ */
+static int
+ice_ptp_port_phy_stop_checked(struct ice_ptp_port *ptp_port)
+{
+	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
+	int err;
+
+	mutex_lock(&ptp_port->ps_lock);
+	if (READ_ONCE(pf->ptp.state) == ICE_PTP_UNINIT) {
+		mutex_unlock(&ptp_port->ps_lock);
+		return 0;
+	}
+	err = ice_ptp_port_phy_stop_locked(ptp_port);
 	mutex_unlock(&ptp_port->ps_lock);
 
 	return err;
@@ -2348,9 +2387,18 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 	int err;
 
 	if (!ptp_port->link_up)
-		return ice_ptp_port_phy_stop(ptp_port);
+		return ice_ptp_port_phy_stop_checked(ptp_port);
 
 	mutex_lock(&ptp_port->ps_lock);
+
+	/* The callers that check the PTP state do it without ps_lock. PTP
+	 * may have been released meanwhile, so bail out before touching
+	 * anything then.
+	 */
+	if (READ_ONCE(pf->ptp.state) == ICE_PTP_UNINIT) {
+		mutex_unlock(&ptp_port->ps_lock);
+		return 0;
+	}
 
 	switch (hw->mac_type) {
 	case ICE_MAC_E810:
@@ -2404,6 +2452,8 @@ ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
 		if (err)
 			break;
 
+		/* The restart completes a pending restart after a fault */
+		WRITE_ONCE(ptp_port->link_fault_ns, 0);
 		spin_lock_irqsave(&ptp_port->tx.lock, flags);
 		ptp_port->tx.disabled = false;
 		spin_unlock_irqrestore(&ptp_port->tx.lock, flags);
@@ -2439,6 +2489,8 @@ void ice_ptp_link_change(struct ice_pf *pf, bool linkup)
 
 	/* Update cached link status for this port immediately */
 	WRITE_ONCE(ptp_port->link_up, linkup);
+	/* The link status event takes over from a restart after a fault */
+	WRITE_ONCE(ptp_port->link_fault_ns, 0);
 
 	/* Skip HW writes unless PTP is READY and no reset is in progress */
 	if (pf->ptp.state != ICE_PTP_READY ||
@@ -2502,6 +2554,43 @@ void ice_ptp_link_change(struct ice_pf *pf, bool linkup)
 		return;
 	default:
 		dev_warn(ice_pf_to_dev(pf), "%s: Unknown PHY type\n", __func__);
+	}
+}
+
+/**
+ * ice_ptp_link_fault - Stop E825 PTP after a link engine failure
+ * @pf: Board private structure
+ * @lport: logical port reported by the firmware health event
+ *
+ * Stop the PHY timestamping block of the port, which marks outstanding Tx
+ * timestamps stale, since they cannot be trusted anymore, and disables Tx and
+ * Rx timestamping until the PHY timer is restarted.
+ *
+ * The fault reports that no link could be established, but may be reported
+ * before the link-down event of the same link cycle, when the link state last
+ * processed by ice_ptp_link_change() is still up. Do not restart the PHY
+ * right away then, and leave the link state to ice_ptp_link_change(), so that
+ * it still sees every link edge. The fault may also be reported after the
+ * link-up event of the cycle, with no further link status event to come. If
+ * the link is up, have the periodic work restart the PHY once no link status
+ * event has followed for ICE_PTP_LINK_FAULT_RESTART_DELAY_NS.
+ */
+void ice_ptp_link_fault(struct ice_pf *pf, u32 lport)
+{
+	struct ice_ptp_port *ptp_port = &pf->ptp.port;
+	struct ice_port_info *pi = pf->hw.port_info;
+
+	if (pf->hw.mac_type != ICE_MAC_GENERIC_3K_E825 || !pi ||
+	    lport != pi->lport)
+		return;
+
+	if (pf->ptp.state != ICE_PTP_READY || pf->hw.reset_ongoing)
+		return;
+
+	ice_ptp_port_phy_stop_checked(ptp_port);
+	if (READ_ONCE(ptp_port->link_up)) {
+		WRITE_ONCE(ptp_port->link_fault_tries, 0);
+		WRITE_ONCE(ptp_port->link_fault_ns, ktime_get_ns());
 	}
 }
 
@@ -4277,6 +4366,67 @@ static void ice_ptp_tspll_monitor(struct ice_pf *pf)
 	mutex_unlock(&pf->dplls.lock);
 }
 
+/**
+ * ice_ptp_restart_after_link_fault - Restart the PHY after a parallel fault
+ * @pf: Board private structure
+ *
+ * ice_ptp_link_fault() stops the PHY timestamping block of the port, and
+ * leaves restarting it to the next link status event. If the fault was
+ * handled with the link up and no link status event has followed within
+ * ICE_PTP_LINK_FAULT_RESTART_DELAY_NS, the link is taken to have stayed up,
+ * so restart the PHY here, as Tx and Rx timestamping would otherwise stay
+ * disabled. A failed restart is retried by the next runs of the periodic
+ * work, for up to ICE_PTP_LINK_FAULT_RESTART_TRIES attempts in total.
+ *
+ * The link state is only known from the link status events. If the link-down
+ * event of the cycle comes later than the delay, the PHY is restarted on a
+ * link which is down, and accepts Tx timestamp requests until that event
+ * stops it again.
+ *
+ * Context: called from the periodic work; ice_ptp_port_phy_restart() takes
+ * the port ps_lock.
+ */
+static void ice_ptp_restart_after_link_fault(struct ice_pf *pf)
+{
+	struct ice_ptp_port *port = &pf->ptp.port;
+	u64 fault_ns = READ_ONCE(port->link_fault_ns);
+	int err;
+
+	if (!fault_ns ||
+	    ktime_get_ns() - fault_ns < ICE_PTP_LINK_FAULT_RESTART_DELAY_NS)
+		return;
+
+	/* A link status event or a restart may have taken over meanwhile */
+	if (READ_ONCE(port->link_fault_ns) != fault_ns ||
+	    pf->ptp.state != ICE_PTP_READY || pf->hw.reset_ongoing ||
+	    !ice_pf_state_is_nominal(pf))
+		return;
+
+	/* Do not clear the time of a fault handled since it was read */
+	if (!READ_ONCE(port->link_up)) {
+		cmpxchg64(&port->link_fault_ns, fault_ns, 0);
+		return;
+	}
+
+	/* A successful restart clears link_fault_ns */
+	err = ice_ptp_port_phy_restart(port);
+	if (!err)
+		return;
+
+	/* A fault handled meanwhile starts the count over */
+	if (READ_ONCE(port->link_fault_ns) != fault_ns)
+		return;
+
+	WRITE_ONCE(port->link_fault_tries, port->link_fault_tries + 1);
+	if (port->link_fault_tries < ICE_PTP_LINK_FAULT_RESTART_TRIES ||
+	    cmpxchg64(&port->link_fault_ns, fault_ns, 0) != fault_ns)
+		return;
+
+	dev_err(ice_pf_to_dev(pf),
+		"Failed to restart PTP on port %u after a parallel fault, err %d; timestamping disabled until the PHY is next restarted\n",
+		port->port_num, err);
+}
+
 static void ice_ptp_periodic_work(struct kthread_work *work)
 {
 	struct ice_ptp *ptp = container_of(work, struct ice_ptp, work.work);
@@ -4289,6 +4439,8 @@ static void ice_ptp_periodic_work(struct kthread_work *work)
 	ice_ptp_tspll_monitor(pf);
 
 	err = ice_ptp_update_cached_phctime(pf);
+
+	ice_ptp_restart_after_link_fault(pf);
 
 	ice_ptp_maybe_trigger_tx_interrupt(pf);
 
