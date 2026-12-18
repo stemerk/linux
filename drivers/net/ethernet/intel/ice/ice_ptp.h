@@ -133,6 +133,9 @@ enum ice_tx_tstamp_work {
 /**
  * struct ice_ptp_tx - Tracking structure for all Tx timestamp requests on a port
  * @lock: lock to prevent concurrent access to fields of this struct
+ * @owner_walks: number of counted timestamp walks in progress, which
+ *               ice_ptp_release_tx_tracker() waits for before detaching
+ *               the buffers
  * @tstamps: array of len to store outstanding requests
  * @in_use: bitmap of len to indicate which slots are in use
  * @stale: bitmap of len to indicate slots which have stale timestamps
@@ -165,6 +168,7 @@ enum ice_tx_tstamp_work {
  */
 struct ice_ptp_tx {
 	spinlock_t lock; /* lock protecting timestamp tracker state */
+	atomic_t owner_walks; /* clock owner walks of the timestamps */
 	struct ice_tx_tstamp *tstamps;
 	unsigned long *in_use;
 	unsigned long *stale;

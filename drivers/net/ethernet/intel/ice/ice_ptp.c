@@ -1236,7 +1236,7 @@ static void ice_ptp_tx_tstamp_recover(struct ice_ptp_port *ptp_port,
 }
 
 /**
- * ice_ptp_process_tx_tstamp - Process Tx timestamps for a port
+ * __ice_ptp_process_tx_tstamp - Process Tx timestamps for a port
  * @tx: the PTP Tx timestamp tracker
  * @pass_ns: monotonic time when the processing pass started, before the
  *           timestamps of any port were read
@@ -1298,7 +1298,7 @@ static void ice_ptp_tx_tstamp_recover(struct ice_ptp_port *ptp_port,
  * the packet will never be sent by hardware and discard it without reading
  * the timestamp register.
  */
-static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
+static void __ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
 {
 	DECLARE_BITMAP(in_use, INDEX_PER_PORT_MAX);
 	struct ice_ptp_port *ptp_port;
@@ -1569,6 +1569,34 @@ skip_ts_read:
 	}
 
 	pf->ptp.tx_hwtstamp_good += tstamp_good;
+}
+
+/**
+ * ice_ptp_process_tx_tstamp - Process Tx timestamps, as a counted walk
+ * @tx: the PTP Tx timestamp tracker
+ * @pass_ns: the shared timestamp of this processing pass
+ *
+ * Reject a tracker released under the tracker lock, and count the walk,
+ * so that ice_ptp_release_tx_tracker() on the PF owning the tracker does
+ * not detach the buffers from under the clock owner, see
+ * ice_ptp_tx_tstamp_owner().
+ */
+static void ice_ptp_process_tx_tstamp(struct ice_ptp_tx *tx, u64 pass_ns)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	if (!tx->init) {
+		spin_unlock_irqrestore(&tx->lock, flags);
+		return;
+	}
+	atomic_inc(&tx->owner_walks);
+	spin_unlock_irqrestore(&tx->lock, flags);
+
+	__ice_ptp_process_tx_tstamp(tx, pass_ns);
+
+	if (atomic_dec_and_test(&tx->owner_walks))
+		wake_up_var(&tx->owner_walks);
 }
 
 static void ice_ptp_release_port_srcu(struct kref *ref)
@@ -2075,6 +2103,13 @@ ice_ptp_release_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 	}
 	tx->init = 0;
 	spin_unlock_irqrestore(&tx->lock, flags);
+
+	/* The clock owner may be processing this tracker from its own Tx
+	 * timestamp work or interrupt, see ice_ptp_tx_tstamp_owner(). Wait
+	 * for a walk in flight before detaching the buffers from under it.
+	 */
+	wait_var_event(&tx->owner_walks,
+		       atomic_read(&tx->owner_walks) == 0);
 
 	/* wait for potentially outstanding interrupt to complete */
 	synchronize_irq(pf->oicr_irq.virq);
