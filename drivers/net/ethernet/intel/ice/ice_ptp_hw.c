@@ -4987,13 +4987,17 @@ static int ice_ptp_prep_phy_time_e810(struct ice_hw *hw, u32 time)
  * ice_ptp_prep_phy_adj_ll_e810 - Prep PHY ports for a time adjustment
  * @hw: pointer to HW struct
  * @adj: adjustment value to program
+ * @cmd_sent: output, true once the command was written to the interface
  *
  * Use the low latency firmware interface to program PHY time adjustment to
  * all PHY ports.
  *
- * Return: 0 on success, -EBUSY on timeout
+ * Return: 0 on success, negative error code otherwise. The command never
+ * reached the firmware when @cmd_sent is false, and it cannot be applied
+ * late then.
  */
-static int ice_ptp_prep_phy_adj_ll_e810(struct ice_hw *hw, s32 adj)
+static int ice_ptp_prep_phy_adj_ll_e810(struct ice_hw *hw, s32 adj,
+					bool *cmd_sent)
 {
 	const u8 tmr_idx = hw->func_caps.ts_func_info.tmr_index_owned;
 	struct ice_e810_params *params = &hw->ptp.phy.e810;
@@ -5018,6 +5022,7 @@ static int ice_ptp_prep_phy_adj_ll_e810(struct ice_hw *hw, s32 adj)
 	val = FIELD_PREP(REG_LL_PROXY_H_PHY_TMR_CMD_M, REG_LL_PROXY_H_PHY_TMR_CMD_ADJ) |
 	      FIELD_PREP(REG_LL_PROXY_H_PHY_TMR_IDX_M, tmr_idx) | REG_LL_PROXY_H_EXEC;
 	wr32(hw, REG_LL_PROXY_H, val);
+	*cmd_sent = true;
 
 	/* Read the register repeatedly until the FW indicates completion */
 	err = read_poll_timeout_atomic(rd32, val,
@@ -5044,17 +5049,33 @@ static int ice_ptp_prep_phy_adj_ll_e810(struct ice_hw *hw, s32 adj)
  * The adjustment value only contains the portion used for the upper 32bits of
  * the PHY timer, usually in units of nominal nanoseconds. Negative
  * adjustments are supported using 2s complement arithmetic.
+ *
+ * A low latency command which reached the interface must not be redone
+ * over the sideband queue if it timed out: the firmware may still apply
+ * it later, see ice_ptp_abort_ll_ts_req(). A request which failed
+ * before its command was written never reached the firmware, which
+ * cannot apply it late, and is redone over the sideband queue.
+ *
+ * Return: 0 on success, negative error code otherwise.
  */
 static int ice_ptp_prep_phy_adj_e810(struct ice_hw *hw, s32 adj)
 {
 	u8 tmr_idx;
+	bool cmd_sent = false;
 	int err;
 
 	if (hw->dev_caps.ts_dev_info.ll_phy_tmr_update) {
-		err = ice_ptp_prep_phy_adj_ll_e810(hw, adj);
-		if (err != -ETIMEDOUT && err != -EBUSY)
+		err = ice_ptp_prep_phy_adj_ll_e810(hw, adj, &cmd_sent);
+		if (!err || cmd_sent)
 			return err;
-		ice_debug(hw, ICE_DBG_PTP, "LL adj timed out or stuck, falling back to SBQ\n");
+
+		/* The command never reached the interface, so the firmware
+		 * cannot apply it late. Program the adjustment over the
+		 * sideband queue instead.
+		 */
+		ice_debug(hw, ICE_DBG_PTP,
+			  "LL adj not sent, err %d, falling back to SBQ\n",
+			  err);
 	}
 
 	tmr_idx = hw->func_caps.ts_func_info.tmr_index_owned;
@@ -5083,13 +5104,17 @@ static int ice_ptp_prep_phy_adj_e810(struct ice_hw *hw, s32 adj)
  * ice_ptp_prep_phy_incval_ll_e810 - Prep PHY ports increment value change
  * @hw: pointer to HW struct
  * @incval: The new 40bit increment value to prepare
+ * @cmd_sent: output, true once the command was written to the interface
  *
  * Use the low latency firmware interface to program PHY time increment value
  * for all PHY ports.
  *
- * Return: 0 on success, -EBUSY on timeout
+ * Return: 0 on success, negative error code otherwise. The command never
+ * reached the firmware when @cmd_sent is false, and it cannot be applied
+ * late then.
  */
-static int ice_ptp_prep_phy_incval_ll_e810(struct ice_hw *hw, u64 incval)
+static int ice_ptp_prep_phy_incval_ll_e810(struct ice_hw *hw, u64 incval,
+					   bool *cmd_sent)
 {
 	const u8 tmr_idx = hw->func_caps.ts_func_info.tmr_index_owned;
 	struct ice_e810_params *params = &hw->ptp.phy.e810;
@@ -5115,6 +5140,7 @@ static int ice_ptp_prep_phy_incval_ll_e810(struct ice_hw *hw, u64 incval)
 	      FIELD_PREP(REG_LL_PROXY_H_TS_HIGH, (u8)upper_32_bits(incval)) |
 	      FIELD_PREP(REG_LL_PROXY_H_PHY_TMR_IDX_M, tmr_idx) | REG_LL_PROXY_H_EXEC;
 	wr32(hw, REG_LL_PROXY_H, val);
+	*cmd_sent = true;
 
 	/* Read the register repeatedly until the FW indicates completion */
 	err = read_poll_timeout_atomic(rd32, val,
@@ -5137,18 +5163,34 @@ static int ice_ptp_prep_phy_incval_ll_e810(struct ice_hw *hw, u64 incval)
  * Prepare the PHY port for a new increment value by programming the PHY
  * ETH_GLTSYN_SHADJ_L and ETH_GLTSYN_SHADJ_H registers. The actual change is
  * completed by issuing an ICE_PTP_INIT_INCVAL command.
+ *
+ * A low latency command which reached the interface must not be redone
+ * over the sideband queue if it timed out: the firmware may still apply
+ * it later, see ice_ptp_abort_ll_ts_req(). A request which failed
+ * before its command was written never reached the firmware, which
+ * cannot apply it late, and is redone over the sideband queue.
+ *
+ * Return: 0 on success, negative error code otherwise.
  */
 static int ice_ptp_prep_phy_incval_e810(struct ice_hw *hw, u64 incval)
 {
 	u32 high, low;
 	u8 tmr_idx;
+	bool cmd_sent = false;
 	int err;
 
 	if (hw->dev_caps.ts_dev_info.ll_phy_tmr_update) {
-		err = ice_ptp_prep_phy_incval_ll_e810(hw, incval);
-		if (err != -ETIMEDOUT && err != -EBUSY)
+		err = ice_ptp_prep_phy_incval_ll_e810(hw, incval, &cmd_sent);
+		if (!err || cmd_sent)
 			return err;
-		ice_debug(hw, ICE_DBG_PTP, "LL incval timed out or stuck, falling back to SBQ\n");
+
+		/* The command never reached the interface, so the firmware
+		 * cannot apply it late. Program the increment value over
+		 * the sideband queue instead.
+		 */
+		ice_debug(hw, ICE_DBG_PTP,
+			  "LL incval not sent, err %d, falling back to SBQ\n",
+			  err);
 	}
 
 	tmr_idx = hw->func_caps.ts_func_info.tmr_index_owned;
