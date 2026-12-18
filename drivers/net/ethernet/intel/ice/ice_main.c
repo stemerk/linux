@@ -3892,13 +3892,15 @@ static void ice_set_pf_caps(struct ice_pf *pf)
 		set_bit(ICE_FLAG_RSS_ENA, pf->flags);
 
 	clear_bit(ICE_FLAG_FD_ENA, pf->flags);
+
+	/* ctrl_vsi_idx will be set to a valid value when flow director
+	 * is setup by ice_init_fdir
+	 */
+	pf->ctrl_vsi_idx = ICE_NO_VSI;
+
 	if (func_caps->fd_fltr_guar > 0 || func_caps->fd_fltr_best_effort > 0) {
 		u16 unused;
 
-		/* ctrl_vsi_idx will be set to a valid value when flow director
-		 * is setup by ice_init_fdir
-		 */
-		pf->ctrl_vsi_idx = ICE_NO_VSI;
 		set_bit(ICE_FLAG_FD_ENA, pf->flags);
 		/* force guaranteed filter pool for PF */
 		ice_alloc_fd_guar_item(&pf->hw, &unused,
@@ -4691,16 +4693,20 @@ static void ice_init_features(struct ice_pf *pf)
 {
 	struct device *dev = ice_pf_to_dev(pf);
 
-	if (ice_is_safe_mode(pf))
-		return;
-
 	/* pf->dplls.lock guards TSPLL/CGU access shared between the DPLL
 	 * subsystem callbacks and the PTP periodic worker's TSPLL monitor.
 	 * Initialize it before ice_ptp_init() so the PTP kworker never sees
 	 * an uninitialized mutex, and destroy it in ice_deinit_features()
 	 * only after ice_ptp_release() has drained the kworker.
+	 *
+	 * Initialize it even in safe mode: ice_deinit_features() unwinds it
+	 * on every path, also when a rebuild entered safe mode after the
+	 * features had already been initialized.
 	 */
 	mutex_init(&pf->dplls.lock);
+
+	if (ice_is_safe_mode(pf))
+		return;
 
 	/* initialize DDP driven features */
 	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
@@ -4736,9 +4742,6 @@ static void ice_deinit_features(struct ice_pf *pf)
 	/* A rebuild may enter safe mode after PTP was initialized */
 	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
 		ice_ptp_release(pf);
-
-	if (ice_is_safe_mode(pf))
-		return;
 
 	ice_deinit_lag(pf);
 	if (test_bit(ICE_FLAG_DCB_CAPABLE, pf->flags))
