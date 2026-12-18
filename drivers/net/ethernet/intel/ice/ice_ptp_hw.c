@@ -1977,6 +1977,18 @@ int ice_phy_cfg_intr_eth56g(struct ice_hw *hw, u8 port, bool ena, u8 threshold)
 	return 0;
 }
 
+/* Reset the timer command of a PHY port after a failed operation,
+ * reporting failures: a command left armed on the port may be applied
+ * by a later sync.
+ */
+static void ice_ptp_reset_port_cmd_eth56g(struct ice_hw *hw, u8 port)
+{
+	if (ice_ptp_one_port_cmd(hw, port, ICE_PTP_NOP))
+		dev_warn(ice_hw_to_dev(hw),
+			 "Failed to reset the timer command of port %u\n",
+			 port);
+}
+
 /**
  * ice_read_phy_and_phc_time_eth56g - Simultaneously capture PHC and PHY time
  * @hw: pointer to the HW struct
@@ -2014,8 +2026,11 @@ static int ice_read_phy_and_phc_time_eth56g(struct ice_hw *hw, u8 port,
 
 	/* Issue the sync to start the ICE_PTP_READ_TIME capture */
 	err = ice_ptp_exec_tmr_cmd(hw);
-	if (err)
+	if (err) {
+		/* Do not leave the capture command armed on the port */
+		ice_ptp_reset_port_cmd_eth56g(hw, port);
 		return err;
+	}
 
 	/* Read the captured PHC time from the shadow time registers */
 	if (ice_is_primary(hw)) {
@@ -2077,8 +2092,13 @@ static int ice_sync_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 	int err;
 
 	err = ice_read_phy_and_phc_time_eth56g(hw, port, &phy_time, &phc_time);
-	if (err)
+	if (err) {
+		/* The caller may have left a timer command armed and
+		 * synced. Reset it so a later command does not replay it.
+		 */
+		ice_ptp_reset_port_cmd_eth56g(hw, port);
 		return err;
+	}
 
 	/* Calculate the amount required to add to the port time in order for
 	 * it to match the PHC time.
@@ -2100,14 +2120,17 @@ static int ice_sync_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 		return err;
 
 	err = ice_ptp_one_port_cmd(hw, port, ICE_PTP_ADJ_TIME);
-	if (err)
+	if (err) {
+		/* The command may be armed on one side of the port */
+		ice_ptp_reset_port_cmd_eth56g(hw, port);
 		return err;
+	}
 
 	/* Issue the sync to activate the time adjustment */
 	err = ice_ptp_exec_tmr_cmd(hw);
 	if (err) {
 		/* Do not leave the adjustment for a later sync to apply */
-		ice_ptp_one_port_cmd(hw, port, ICE_PTP_NOP);
+		ice_ptp_reset_port_cmd_eth56g(hw, port);
 		return err;
 	}
 
@@ -2119,7 +2142,7 @@ static int ice_sync_phy_timer_eth56g(struct ice_hw *hw, u8 port)
 		/* The adjustment may still be armed on the port. Reset it
 		 * so a later timestamp command does not replay it.
 		 */
-		ice_ptp_one_port_cmd(hw, port, ICE_PTP_NOP);
+		ice_ptp_reset_port_cmd_eth56g(hw, port);
 		return err;
 	}
 
@@ -4273,8 +4296,14 @@ static int ice_sync_phy_timer_e82x(struct ice_hw *hw, u8 port)
 	 * verify that the time was properly adjusted.
 	 */
 	err = ice_read_phy_and_phc_time_e82x(hw, port, &phy_time, &phc_time);
-	if (err)
+	if (err) {
+		/* Do not leave the adjustment armed for a later sync */
+		if (ice_ptp_one_port_cmd(hw, port, ICE_PTP_NOP))
+			dev_warn(ice_hw_to_dev(hw),
+				 "Failed to reset the timer command of port %u\n",
+				 port);
 		goto err_unlock;
+	}
 
 	dev_info(ice_hw_to_dev(hw),
 		 "Port %u PHY time synced to PHC: 0x%016llX, 0x%016llX\n",
