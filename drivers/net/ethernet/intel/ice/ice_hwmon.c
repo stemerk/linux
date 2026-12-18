@@ -120,7 +120,15 @@ void ice_hwmon_init(struct ice_pf *pf)
 
 void ice_hwmon_exit(struct ice_pf *pf)
 {
-	if (!pf->hwmon_dev)
+	struct device *hwmon_dev = pf->hwmon_dev;
+
+	if (!hwmon_dev)
 		return;
-	hwmon_device_unregister(pf->hwmon_dev);
+
+	/* Forget the device before releasing it, so that a teardown
+	 * which follows a rebuild into safe mode does not unregister
+	 * the same device twice.
+	 */
+	pf->hwmon_dev = NULL;
+	hwmon_device_unregister(hwmon_dev);
 }
