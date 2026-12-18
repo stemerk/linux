@@ -3632,12 +3632,27 @@ void ice_ptp_init(struct ice_pf *pf)
 	if (err)
 		goto err_clean_pf;
 
-	/* Restart the PHY timestamping block of this port and of every
-	 * other port on the adapter, the same way ice_ptp_rebuild_owner()
-	 * does, to restore the ports of PFs which stayed up while this PF
-	 * became the clock owner.
-	 */
-	ice_ptp_restart_all_phy(pf);
+	if (ice_pf_src_tmr_owned(pf)) {
+		/* Restart the PHY timestamping block of this port and of
+		 * every other port on the adapter, the same way
+		 * ice_ptp_rebuild_owner() does, to restore the ports of
+		 * PFs which stayed up while this PF became the clock
+		 * owner. The sweep skips a port without link, so take
+		 * this one down when its link is off; a link event will
+		 * not come for it before the link is back.
+		 */
+		ice_ptp_restart_all_phy(pf);
+		if (!ptp->port.link_up)
+			ice_ptp_port_phy_restart(&ptp->port);
+	} else {
+		/* Only the PF which owns the source clock may command
+		 * the PHYs of the other ports; a secondary PF must not
+		 * disturb the timestamping of the clock owner. Take
+		 * this PF's own port down, which also stops the block
+		 * of a port without link.
+		 */
+		ice_ptp_port_phy_restart(&ptp->port);
+	}
 
 	/* Configure initial Tx interrupt settings */
 	ice_ptp_cfg_tx_interrupt(pf);
