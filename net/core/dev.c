@@ -3312,6 +3312,7 @@ int netif_set_real_num_tx_queues(struct net_device *dev, unsigned int txq)
 
 		if (disabling) {
 			synchronize_net();
+			qdisc_reenqueue_all_tx_gt(dev, txq);
 			qdisc_reset_all_tx_gt(dev, txq);
 #ifdef CONFIG_XPS
 			netif_reset_xps_queues_gt(dev, txq);

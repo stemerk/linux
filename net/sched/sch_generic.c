@@ -1125,6 +1125,154 @@ void qdisc_reset(struct Qdisc *qdisc)
 }
 EXPORT_SYMBOL(qdisc_reset);
 
+/* The bstats instance ->dequeue() charges on this CPU. Callers hold the
+ * qdisc lock (and seqlock for TCQ_F_NOLOCK) with BH disabled, which
+ * excludes every other writer of it.
+ */
+static struct gnet_stats_basic_sync *qdisc_local_bstats(struct Qdisc *q)
+{
+	return qdisc_is_percpu_stats(q) ? this_cpu_ptr(q->cpu_bstats) : &q->bstats;
+}
+
+static void qdisc_bstats_restore(struct gnet_stats_basic_sync *b,
+				 u64 bytes, u64 packets)
+{
+	u64_stats_update_begin(&b->syncp);
+	u64_stats_set(&b->bytes, bytes);
+	u64_stats_set(&b->packets, packets);
+	u64_stats_update_end(&b->syncp);
+}
+
+/* Pick a remaining TX queue within the traffic class of @skb. */
+static unsigned int qdisc_reenqueue_pick_txq(struct net_device *dev,
+					     const struct sk_buff *skb,
+					     unsigned int i,
+					     unsigned int new_txq)
+{
+	unsigned int qoffset = 0, qcount = new_txq;
+
+	if (READ_ONCE(dev->num_tc)) {
+		u8 tc = netdev_get_prio_tc_map(dev, skb->priority);
+		struct netdev_tc_txq tc_txq = dev->tc_to_txq[tc];
+
+		if (tc_txq.count && tc_txq.offset + tc_txq.count <= new_txq) {
+			qoffset = tc_txq.offset;
+			qcount = tc_txq.count;
+		}
+	}
+
+	return qoffset + i % qcount;
+}
+
+/* Move skbs queued on TX qdiscs of queues that are about to be disabled
+ * to the remaining queues, so that a decrease of real_num_tx_queues does
+ * not silently discard packets already accepted by the stack. Only
+ * per-queue qdiscs (TCQ_F_ONETXQUEUE, e.g. children of mq/mqprio) are
+ * drained; a root qdisc shared by all TX queues already holds the packets
+ * of the remaining queues and keeps the legacy reset semantics. Packets
+ * that the destination qdisc refuses to accept keep the legacy drop
+ * semantics.
+ *
+ * Called with RTNL held, in process context.
+ */
+void qdisc_reenqueue_all_tx_gt(struct net_device *dev, unsigned int new_txq)
+{
+	unsigned int i;
+
+	for (i = new_txq; i < dev->num_tx_queues; i++) {
+		struct netdev_queue *txq = netdev_get_tx_queue(dev, i);
+		struct Qdisc *q = rtnl_dereference(txq->qdisc);
+		struct gnet_stats_basic_sync *bstats;
+		struct sk_buff *dropped = NULL;
+		struct sk_buff_head moved;
+		u64 sent_bytes, sent_packets;
+		unsigned int n = 0;
+		u32 len = 0;
+		bool nolock;
+		struct sk_buff *skb;
+
+		if (!q || q == &noop_qdisc || !(q->flags & TCQ_F_ONETXQUEUE))
+			continue;
+
+		nolock = q->flags & TCQ_F_NOLOCK;
+		if (nolock)
+			spin_lock_bh(&q->seqlock);
+		spin_lock_bh(qdisc_lock(q));
+
+		/* Moved skbs are not sent here; undo whatever ->dequeue()
+		 * charges to the qdisc's own counters (not its classes').
+		 */
+		bstats = qdisc_local_bstats(q);
+		sent_bytes = u64_stats_read(&bstats->bytes);
+		sent_packets = u64_stats_read(&bstats->packets);
+
+		skb_queue_head_init(&moved);
+		while (true) {
+			skb = __skb_dequeue(&q->skb_bad_txq);
+			if (!skb)
+				skb = __skb_dequeue(&q->gso_skb);
+			if (!skb && q->dequeue)
+				skb = q->dequeue(q);
+			if (!skb)
+				break;
+			len += qdisc_pkt_len(skb);
+			n++;
+			__skb_queue_tail(&moved, skb);
+		}
+
+		qdisc_bstats_restore(bstats, sent_bytes, sent_packets);
+		if (n)
+			qdisc_tree_reduce_backlog(q, n, len);
+		/* Drops made by ->dequeue() are normally freed by qdisc_run_end() */
+		if (q->flags & TCQ_F_DEQUEUE_DROPS) {
+			dropped = q->to_free;
+			q->to_free = NULL;
+		}
+		spin_unlock_bh(qdisc_lock(q));
+		if (nolock)
+			spin_unlock_bh(&q->seqlock);
+
+		tcf_kfree_skb_list(dropped, q, txq, dev);
+
+		/* qdisc_reset_all_tx_gt() still runs after this and resets
+		 * the (now drained) source qdiscs.
+		 */
+		while ((skb = __skb_dequeue(&moved))) {
+			unsigned int j = qdisc_reenqueue_pick_txq(dev, skb, i,
+								  new_txq);
+			struct netdev_queue *to_txq = netdev_get_tx_queue(dev, j);
+			struct Qdisc *tq = rtnl_dereference(to_txq->qdisc);
+			struct sk_buff *to_free = NULL;
+
+			skb_set_queue_mapping(skb, j);
+			if (!tq || tq == &noop_qdisc || tq == q || !tq->enqueue) {
+				kfree_skb_reason(skb, SKB_DROP_REASON_QDISC_DROP);
+				continue;
+			}
+
+			/* Same context as __dev_xmit_skb(): the enqueue path of
+			 * lockless qdiscs takes locks also taken from softirq.
+			 */
+			local_bh_disable();
+			if (tq->flags & TCQ_F_NOLOCK) {
+				/* Dropped skbs are placed in to_free by the qdisc */
+				tq->enqueue(skb, tq, &to_free);
+				/* Keep __dev_xmit_skb() from bypassing the backlog */
+				set_bit(__QDISC_STATE_DRAINING, &tq->state);
+			} else {
+				spin_lock(qdisc_lock(tq));
+				tq->enqueue(skb, tq, &to_free);
+				spin_unlock(qdisc_lock(tq));
+			}
+			local_bh_enable();
+			tcf_kfree_skb_list(to_free, tq, to_txq, dev);
+
+			/* Nothing else may run the queue if it is already awake */
+			netif_schedule_queue(to_txq);
+		}
+	}
+}
+
 static void qdisc_free_cb(struct rcu_head *head)
 {
 	struct Qdisc *q = container_of(head, struct Qdisc, rcu);

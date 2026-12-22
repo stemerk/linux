@@ -855,6 +855,11 @@ static inline void qdisc_reset_all_tx_gt(struct net_device *dev, unsigned int i)
 	}
 }
 
+/* Requeue skbs from TX qdiscs of queues being disabled onto the
+ * remaining queues before qdisc_reset_all_tx_gt() wipes them.
+ */
+void qdisc_reenqueue_all_tx_gt(struct net_device *dev, unsigned int new_txq);
+
 /* Are all TX queues of the device empty?  */
 static inline bool qdisc_all_tx_empty(const struct net_device *dev)
 {
