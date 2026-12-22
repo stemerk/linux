@@ -6001,6 +6001,21 @@ void ice_ptp_init(struct ice_pf *pf)
 	if (err)
 		goto err_setup_pf;
 
+	/* Seed the cached PTP link state from the current PHY link status
+	 * before restarting the PHY timestamping block. On a fresh load
+	 * the port structure is zeroed (link_up == false); if the link is
+	 * already up at probe (for example after a PXE boot or a kexec)
+	 * no link-change edge will follow, and ice_ptp_link_change() is
+	 * edge-driven, so the flag would stay stale. Seeding it here also
+	 * lets ice_ptp_port_phy_restart() make the correct start/stop
+	 * decision instead of stopping the PHY timer on an already-up
+	 * link.
+	 */
+	if (pf->hw.port_info)
+		WRITE_ONCE(ptp->port.link_up,
+			   !!(pf->hw.port_info->phy.link_info.link_info &
+			      ICE_AQ_LINK_UP));
+
 	if (ice_pf_src_tmr_owned(pf)) {
 		/* Restart the PHY timestamping block of this port and of
 		 * every other port on the adapter, the same way
